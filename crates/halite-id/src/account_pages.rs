@@ -73,6 +73,7 @@ async fn account_body(
     message: Option<(Tone, &str)>,
 ) -> Markup {
     let recovery_left = crate::recovery::remaining(&state.db, session.user.id).await.unwrap_or(0);
+    let passkeys = crate::passkeys::list(&state.db, session.user.id).await.unwrap_or_default();
     let now = i64::try_from(unix_now()).unwrap_or(i64::MAX);
     let sessions = accounts::user_sessions(&state.db, session.user.id, cookie).await.unwrap_or_default();
     let others = sessions.iter().filter(|s| !s.current).count();
@@ -111,6 +112,27 @@ async fn account_body(
         (ui::card("Authenticator", &html! {
             p { "Moving to a new phone or app? Pair the new one; the old one stops working." }
             p { a href="/account/totp" { "Pair a new authenticator" } }
+        }))
+        (ui::card("Passkeys and security keys", &html! {
+            p { "Sign in with your fingerprint, face, device PIN or a security key instead of a code." }
+            @if passkeys.is_empty() { (ui::empty("No passkeys yet.")) } @else {
+                (ui::table(&["Name", "Added", "Last used", ""], &passkeys.iter().map(|k| vec![
+                    html! { (k.name) },
+                    ui::ago(Some(k.created_at), now),
+                    ui::ago(k.last_used_at, now),
+                    html! {
+                        form method="post" action=(format!("/account/passkeys/{}/remove", k.id)) hx-confirm=(format!("Remove the passkey {}?", k.name)) {
+                            input type="hidden" name="_csrf" value=(session.csrf);
+                            button.link.danger type="submit" { "Remove" }
+                        }
+                    },
+                ]).collect::<Vec<_>>()))
+            }
+            label for="passkey-name" { "Name for a new one" }
+            input #passkey-name maxlength="60" placeholder="Laptop, phone, YubiKey…";
+            button type="button" data-passkey="register" data-csrf=(session.csrf) data-name-field="passkey-name" { "Add a passkey" }
+            p.muted data-passkey-status aria-live="polite" {}
+            script src=(crate::passkeys::SCRIPT_PATH.as_str()) defer {}
         }))
         (ui::card("Recovery codes", &html! {
             p { "You have " strong { (recovery_left) } " unused recovery code(s). Each signs you in once if you lose your authenticator." }

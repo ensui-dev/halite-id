@@ -69,7 +69,7 @@ pub const fn cookie_name(https: bool) -> &'static str {
     if https { "__Host-halite-id" } else { "halite_id" }
 }
 
-fn set_cookie(state: &AppState, value: &str) -> String {
+pub(crate) fn set_cookie(state: &AppState, value: &str) -> String {
     let secure = if state.https { "; Secure" } else { "" };
     format!("{}={value}; Path=/; HttpOnly; SameSite=Lax{secure}", cookie_name(state.https))
 }
@@ -274,7 +274,11 @@ fn login_key(login: &str, address: Option<&str>) -> String {
     }
 }
 
-fn locked(limits: &SharedLimits, login: &str, address: Option<&str>) -> Option<std::time::Duration> {
+pub(crate) fn locked(
+    limits: &SharedLimits,
+    login: &str,
+    address: Option<&str>,
+) -> Option<std::time::Duration> {
     let l = limits.lock().unwrap_or_else(PoisonError::into_inner);
     let now = Instant::now();
     let by_login = l.logins.check(&login_key(login, address), now).err();
@@ -282,7 +286,7 @@ fn locked(limits: &SharedLimits, login: &str, address: Option<&str>) -> Option<s
     by_login.max(by_address)
 }
 
-fn failed(limits: &SharedLimits, login: &str, address: Option<&str>) {
+pub(crate) fn failed(limits: &SharedLimits, login: &str, address: Option<&str>) {
     let mut l = limits.lock().unwrap_or_else(PoisonError::into_inner);
     let now = Instant::now();
     l.logins.failure(&login_key(login, address), now);
@@ -355,6 +359,11 @@ struct CodeForm {
 }
 
 fn code_form(error: Option<&str>, next: &str) -> Markup {
+    code_form_with(error, next, None)
+}
+
+/// The code step, with a passkey button when the person has passkeys (`Some(csrf)`).
+fn code_form_with(error: Option<&str>, next: &str, passkey_csrf: Option<&str>) -> Markup {
     form_page(
         "Enter your code",
         error,
@@ -367,6 +376,11 @@ fn code_form(error: Option<&str>, next: &str) -> Markup {
                 button type="submit" { "Sign in" }
             }
             p.muted { "Lost your authenticator? Enter one of your recovery codes instead (xxxx-xxxx-xxxx)." }
+            @if let Some(csrf) = passkey_csrf {
+                p { "Or " button.link type="button" data-passkey="signin" data-csrf=(csrf) data-next=(next) { "use a passkey" } "." }
+                p.muted data-passkey-status aria-live="polite" {}
+                script src=(crate::passkeys::SCRIPT_PATH.as_str()) defer {}
+            }
             p { a href="/login" { "Start again" } }
         },
     )
@@ -380,7 +394,14 @@ async fn code_page(
     let next = safe_next(q.next.as_deref());
     match current(&state, &headers).await {
         Some((_, s)) if s.stage == "full" => Redirect::to(&next).into_response(),
-        Some(_) => html_response(StatusCode::OK, code_form(None, &next)),
+        Some((_, s)) => {
+            let has_passkeys =
+                !crate::passkeys::credential_ids(&state.db, s.user.id).await.unwrap_or_default().is_empty();
+            html_response(
+                StatusCode::OK,
+                code_form_with(None, &next, has_passkeys.then_some(s.csrf.as_str())),
+            )
+        }
         None => Redirect::to("/login").into_response(),
     }
 }

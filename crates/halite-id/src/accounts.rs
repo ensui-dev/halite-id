@@ -542,6 +542,43 @@ pub async fn sign_in_recovery(
     Ok(new_session(pool, user_id, "full", origin).await?)
 }
 
+/// The user waiting for a second factor in a `password` session, if it's still valid.
+///
+/// # Errors
+/// The database error.
+pub async fn pending_user(pool: &SqlitePool, pending: &str) -> Result<Option<i64>, sqlx::Error> {
+    let row: Option<(i64,)> = sqlx::query_as(
+        "SELECT u.id FROM sessions s JOIN users u ON u.id = s.user_id \
+         WHERE s.token_hash = ? AND s.stage = 'password' AND s.expires_at > ? AND u.disabled_at IS NULL",
+    )
+    .bind(token::hash(pending))
+    .bind(now())
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(id,)| id))
+}
+
+/// Completes sign-in after a second factor checked elsewhere (a passkey): replaces the
+/// `password` session with a `full` one under a new token.
+///
+/// # Errors
+/// [`AccountError::SignIn`] if the pending session is gone, or the database error.
+pub async fn finish_second_factor(
+    pool: &SqlitePool,
+    pending: &str,
+    origin: &Origin,
+) -> Result<String, AccountError> {
+    let Some(user_id) = pending_user(pool, pending).await? else { return Err(AccountError::SignIn) };
+    let gone = sqlx::query("DELETE FROM sessions WHERE token_hash = ? AND stage = 'password'")
+        .bind(token::hash(pending))
+        .execute(pool)
+        .await?;
+    if gone.rows_affected() != 1 {
+        return Err(AccountError::SignIn);
+    }
+    Ok(new_session(pool, user_id, "full", origin).await?)
+}
+
 /// The session for a cookie value, if it's valid (not expired, idle or of a disabled
 /// user). Refreshes its last use at most once a minute.
 ///
