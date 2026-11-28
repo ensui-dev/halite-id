@@ -1,6 +1,7 @@
 //! Halite ID: single sign-on for the Halite suite (an OpenID Connect provider), with
 //! users, groups, two-factor authentication and sessions.
 
+pub mod access;
 pub mod account_pages;
 pub mod accounts;
 pub mod authorize;

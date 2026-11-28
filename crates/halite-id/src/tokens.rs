@@ -169,7 +169,14 @@ pub fn s256(verifier: &str) -> String {
 }
 
 /// The ID token's and userinfo's claims for a user and the granted scopes.
-async fn claims_for(pool: &SqlitePool, user_id: i64, scope: &str) -> Option<(Value, String)> {
+/// `None` if the account is disabled, or the app declares roles and none applies to the
+/// person any more (they left its groups, or an approval was withdrawn).
+async fn claims_for(
+    pool: &SqlitePool,
+    user_id: i64,
+    client_id: &str,
+    scope: &str,
+) -> Option<(Value, String)> {
     let row: Option<(String, String, String, bool, Option<i64>)> = sqlx::query_as(
         "SELECT login, display_name, email, email_verified, disabled_at FROM users WHERE id = ?",
     )
@@ -196,6 +203,12 @@ async fn claims_for(pool: &SqlitePool, user_id: i64, scope: &str) -> Option<(Val
     if scopes.contains(&"groups") {
         claims["groups"] = json!(crate::groups::of_user(pool, user_id).await.ok()?);
     }
+    // The person's roles in this app (E5-S1), whatever the scope: the app relies on them.
+    match crate::access::effective_roles(pool, user_id, client_id).await.ok()? {
+        None => {}
+        Some(roles) if roles.is_empty() => return None,
+        Some(roles) => claims["roles"] = json!(roles),
+    }
     Some((claims, login))
 }
 
@@ -213,8 +226,14 @@ async fn issue(state: &AppState, grant: &Grant) -> Result<Response, Box<Response
         tracing::error!("token endpoint: {what}");
         oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "try again")
     };
-    let Some((mut claims, login)) = claims_for(&state.db, grant.user_id, &grant.scope).await else {
-        return Err(oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", "the account is disabled"));
+    let Some((mut claims, login)) =
+        claims_for(&state.db, grant.user_id, &grant.client_id, &grant.scope).await
+    else {
+        return Err(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "the account is disabled or has no access to this app",
+        ));
     };
     let Some(keys) = &state.keys else { return Err(server_error("no signing keys")) };
     let (kid, pkcs8) =
@@ -435,8 +454,8 @@ async fn userinfo(State(state): State<AppState>, headers: HeaderMap) -> Response
     else {
         return unauthorized();
     };
-    let row: Option<(i64, String)> = sqlx::query_as(
-        "SELECT user_id, scope FROM access_tokens WHERE token_hash = ? AND expires_at > ? AND revoked_at IS NULL",
+    let row: Option<(i64, String, String)> = sqlx::query_as(
+        "SELECT user_id, scope, client_id FROM access_tokens WHERE token_hash = ? AND expires_at > ? AND revoked_at IS NULL",
     )
     .bind(token::hash(bearer.trim()))
     .bind(now())
@@ -444,8 +463,10 @@ async fn userinfo(State(state): State<AppState>, headers: HeaderMap) -> Response
     .await
     .ok()
     .flatten();
-    let Some((user_id, scope)) = row else { return unauthorized() };
-    let Some((claims, _)) = claims_for(&state.db, user_id, &scope).await else { return unauthorized() };
+    let Some((user_id, scope, client_id)) = row else { return unauthorized() };
+    let Some((claims, _)) = claims_for(&state.db, user_id, &client_id, &scope).await else {
+        return unauthorized();
+    };
     let mut resp = axum::Json(claims).into_response();
     no_store(&mut resp);
     resp

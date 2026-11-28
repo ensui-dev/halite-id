@@ -299,6 +299,75 @@ fn consent_page(session: &Session, client: &Client, req: &AuthRequest, scopes: &
     }
 }
 
+/// Whether this person may use this app (E5-S1). `None` lets them through; otherwise the
+/// page (or, with `prompt=none`, the error to the app) to answer with.
+async fn check_access(
+    state: &AppState,
+    req: &AuthRequest,
+    client: &Client,
+    session: &Session,
+    origin: &crate::accounts::Origin,
+    none: bool,
+    issuer: &str,
+) -> Option<Response> {
+    let decision = match crate::access::decide(&state.db, session.user.id, &client.client_id).await {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::error!("cannot decide access to {}: {e}", client.client_id);
+            return Some(html_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                page("Error", &html! { p { "Something went wrong; try again." } }),
+            ));
+        }
+    };
+    let (detail, title, body) = match &decision {
+        crate::access::Decision::Open | crate::access::Decision::Granted(_) => return None,
+        crate::access::Decision::Pending(roles) => (
+            format!("waiting for approval: {}", roles.join(", ")),
+            "Waiting for approval",
+            html! {
+                h1 { "Waiting for approval" }
+                p { "An administrator needs to approve your access to " strong { (client.name) } " (" (roles.join(", ")) "). They've been asked; try again once they have." }
+            },
+        ),
+        crate::access::Decision::Denied => (
+            "access denied by an administrator".to_owned(),
+            "No access",
+            html! {
+                h1 { "No access" }
+                p { "An administrator declined your access to " strong { (client.name) } ". Ask them if you think that's a mistake." }
+            },
+        ),
+        crate::access::Decision::NoRole => (
+            "no role in this app".to_owned(),
+            "No access",
+            html! {
+                h1 { "No access" }
+                p { "Your account doesn't have access to " strong { (client.name) } ". Ask an administrator to add you to one of its groups." }
+            },
+        ),
+    };
+    let outcome =
+        if matches!(decision, crate::access::Decision::Pending(_)) { Outcome::Ok } else { Outcome::Denied };
+    let action = if outcome == Outcome::Ok { "oidc.access.request" } else { "oidc.access" };
+    halite_audit::record(
+        &state.db,
+        Event {
+            actor: &session.user.login,
+            action,
+            target: Some(&client.client_id),
+            outcome,
+            address: origin.address.as_deref(),
+            detail: Some(&detail),
+        },
+    )
+    .await;
+    if none {
+        return Some(error_to_app(req, "access_denied", &detail, issuer));
+    }
+    Some(html_response(StatusCode::FORBIDDEN, ui::app_page(title, session, Nav::Home, &body)))
+}
+
 async fn authorize(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -320,6 +389,9 @@ async fn authorize(
         let back = format!("/authorize?{}", req.query());
         return Redirect::to(&format!("/login?next={}", enc(&back))).into_response();
     };
+    if let Some(refusal) = check_access(&state, &req, client, &session, &origin, none, &issuer).await {
+        return refusal;
+    }
     if !client.first_party && !has_consent(&state.db, session.user.id, &client.client_id, &scopes).await {
         if none {
             return error_to_app(&req, "consent_required", "consent needed", &issuer);

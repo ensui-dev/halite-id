@@ -17,12 +17,18 @@
 //!   [--first-party]`: register an app; prints a confidential client's secret once
 //! - `halite-id client secret <id>` (a new secret), `client remove <id>`, `client list`
 //! - `halite-id keys rotate`: a new ID-token signing key (the old one stays published 48 h)
+//! - `halite-id app role set <client> <role> [--group G…] [--approval auto|admin]`: declare
+//!   an app's role, granted by those groups, applying at once (`auto`, the default) or after
+//!   an administrator approves each person (`admin`); `app role remove <client> <role>`,
+//!   `app roles <client>`. An app with no roles is open to every signed-in user.
+//! - `halite-id access list [--pending]`, `access approve|deny <login> <client> <role>`
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use halite_audit::{Event, Outcome};
 use halite_core::About;
+use halite_id::access::{self, Approval};
 use halite_id::accounts::{self, NewUser, Role};
 use halite_id::config::{self, Config};
 use halite_id::{AppState, db, groups, router};
@@ -57,6 +63,28 @@ enum AdminAction {
     ClientRemove(String),
     ClientList,
     KeysRotate,
+    AppRoleSet { client: String, role: String, groups: Vec<String>, approval: Approval },
+    AppRoleRemove { client: String, role: String },
+    AppRoles(String),
+    AccessList { pending: bool },
+    AccessDecide { login: String, client: String, role: String, approve: bool },
+}
+
+/// `app role set`'s options in any order.
+fn app_role_set(client: &str, role: &str, mut rest: &[String]) -> Option<AdminAction> {
+    let (mut groups, mut approval) = (Vec::new(), Approval::Auto);
+    loop {
+        match rest {
+            [] => break,
+            [flag, g, more @ ..] if flag == "--group" => {
+                groups.push(g.clone());
+                rest = more;
+            }
+            [flag, a, more @ ..] if flag == "--approval" => (approval, rest) = (Approval::parse(a)?, more),
+            _ => return None,
+        }
+    }
+    Some(AdminAction::AppRoleSet { client: client.to_owned(), role: role.to_owned(), groups, approval })
 }
 
 /// `client add`'s options in any order.
@@ -128,6 +156,25 @@ fn admin_action(args: &[String]) -> Option<AdminAction> {
         [c, a, id] if c == "client" && a == "remove" => AdminAction::ClientRemove(s(id)),
         [c, a] if c == "client" && a == "list" => AdminAction::ClientList,
         [c, a] if c == "keys" && a == "rotate" => AdminAction::KeysRotate,
+        [c, r, a, client, role, rest @ ..] if c == "app" && r == "role" && a == "set" => {
+            return app_role_set(client, role, rest);
+        }
+        [c, r, a, client, role] if c == "app" && r == "role" && a == "remove" => {
+            AdminAction::AppRoleRemove { client: s(client), role: s(role) }
+        }
+        [c, r, client] if c == "app" && r == "roles" => AdminAction::AppRoles(s(client)),
+        [c, a] if c == "access" && a == "list" => AdminAction::AccessList { pending: false },
+        [c, a, flag] if c == "access" && a == "list" && flag == "--pending" => {
+            AdminAction::AccessList { pending: true }
+        }
+        [c, a, login, client, role] if c == "access" && (a == "approve" || a == "deny") => {
+            AdminAction::AccessDecide {
+                login: s(login),
+                client: s(client),
+                role: s(role),
+                approve: a == "approve",
+            }
+        }
         [c] if c == "audit" => AdminAction::Audit(50),
         [c, flag, n] if c == "audit" && flag == "--limit" => {
             AdminAction::Audit(n.parse().ok().filter(|n| (1..=10_000).contains(n))?)
@@ -173,7 +220,11 @@ fn usage() -> String {
          {0} group members <group> [--config PATH]\n       {0} audit [--limit N] [--config PATH]\n       \
          {0} client add <id> --name NAME --redirect URI [--redirect URI…] [--public] [--first-party] [--config PATH]\n       \
          {0} client secret|remove <id> [--config PATH]\n       {0} client list [--config PATH]\n       \
-         {0} keys rotate [--config PATH]\n(default config {1})",
+         {0} keys rotate [--config PATH]\n       \
+         {0} app role set <client> <role> [--group G…] [--approval auto|admin] [--config PATH]\n       \
+         {0} app role remove <client> <role> [--config PATH]\n       {0} app roles <client> [--config PATH]\n       \
+         {0} access list [--pending] [--config PATH]\n       {0} access approve|deny <login> <client> <role> [--config PATH]\n\
+         (default config {1})",
         ABOUT.name,
         config::DEFAULT_PATH
     )
@@ -406,6 +457,67 @@ async fn client_admin(pool: &sqlx::SqlitePool, action: AdminAction) -> Result<()
     Ok(())
 }
 
+async fn access_admin(pool: &sqlx::SqlitePool, action: AdminAction) -> Result<(), String> {
+    let e = |e: halite_id::access::AccessError| e.to_string();
+    match action {
+        AdminAction::AppRoleSet { client, role, groups, approval } => {
+            access::set_role(pool, &client, &role, &groups, approval).await.map_err(e)?;
+            let detail = format!(
+                "groups {}; approval {}",
+                if groups.is_empty() { "none".into() } else { groups.join(", ") },
+                approval.as_str()
+            );
+            audit_cli(pool, "app.role.set", &format!("{client}/{role}"), Some(&detail)).await;
+            println!("{client} role {role}: {detail}.");
+            if groups.is_empty() {
+                println!("No group grants it yet: add --group to give it to people.");
+            }
+        }
+        AdminAction::AppRoleRemove { client, role } => {
+            if !access::remove_role(pool, &client, &role).await.map_err(e)? {
+                return Err(format!("{client} has no role {role}"));
+            }
+            audit_cli(pool, "app.role.remove", &format!("{client}/{role}"), None).await;
+            println!("{client} role {role} removed.");
+        }
+        AdminAction::AppRoles(client) => {
+            let roles = access::roles(pool, &client).await.map_err(e)?;
+            if roles.is_empty() {
+                println!("{client} declares no roles: every signed-in user may use it.");
+            }
+            for r in roles {
+                let groups =
+                    if r.groups.is_empty() { "no group yet".to_owned() } else { r.groups.join(", ") };
+                println!("{}: granted by {groups}; approval {}", r.role, r.approval.as_str());
+            }
+        }
+        AdminAction::AccessList { pending } => {
+            let rows = access::requests(pool, pending).await.map_err(|e| e.to_string())?;
+            if rows.is_empty() {
+                println!(
+                    "{}",
+                    if pending { "No requests waiting." } else { "No requests or decisions yet." }
+                );
+            }
+            for r in rows {
+                let by = r.decided_by.map_or(String::new(), |b| format!(" by {b}"));
+                println!("{} → {} ({}) role {}: {}{by}", r.login, r.client_id, r.app_name, r.role, r.status);
+            }
+        }
+        AdminAction::AccessDecide { login, client, role, approve } => {
+            access::decide_request(pool, &login, &client, &role, approve, &halite_audit::cli_actor())
+                .await
+                .map_err(e)?;
+            let (action, word) =
+                if approve { ("access.approve", "approved") } else { ("access.deny", "denied") };
+            audit_cli(pool, action, &format!("{login} {client}/{role}"), None).await;
+            println!("{login}'s {client} role {role}: {word}.");
+        }
+        _ => unreachable!("not an access action"),
+    }
+    Ok(())
+}
+
 async fn run_admin(config: &Config, action: AdminAction) -> Result<(), String> {
     let pool = db::open(&config.data_dir).await.map_err(|e| e.to_string())?;
     let result = match action {
@@ -445,6 +557,11 @@ async fn run_admin(config: &Config, action: AdminAction) -> Result<(), String> {
             );
             Ok(())
         }
+        a @ (AdminAction::AppRoleSet { .. }
+        | AdminAction::AppRoleRemove { .. }
+        | AdminAction::AppRoles(_)
+        | AdminAction::AccessList { .. }
+        | AdminAction::AccessDecide { .. }) => access_admin(&pool, a).await,
         a => group_admin(&pool, a).await,
     };
     pool.close().await;
@@ -525,6 +642,46 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_the_access_commands() {
+        let a = |s: &str| admin_action(&s.split(' ').map(str::to_owned).collect::<Vec<_>>());
+        assert_eq!(
+            a("app role set halite-cicd admin --group cicd-admins --approval admin --group ops"),
+            Some(AdminAction::AppRoleSet {
+                client: "halite-cicd".into(),
+                role: "admin".into(),
+                groups: vec!["cicd-admins".into(), "ops".into()],
+                approval: Approval::Admin
+            })
+        );
+        assert_eq!(
+            a("app role set halite-cicd viewer"),
+            Some(AdminAction::AppRoleSet {
+                client: "halite-cicd".into(),
+                role: "viewer".into(),
+                groups: vec![],
+                approval: Approval::Auto
+            })
+        );
+        assert_eq!(a("app role set halite-cicd admin --approval sometimes"), None);
+        assert_eq!(
+            a("app role remove forgejo user"),
+            Some(AdminAction::AppRoleRemove { client: "forgejo".into(), role: "user".into() })
+        );
+        assert_eq!(a("app roles forgejo"), Some(AdminAction::AppRoles("forgejo".into())));
+        assert_eq!(a("access list --pending"), Some(AdminAction::AccessList { pending: true }));
+        assert_eq!(
+            a("access deny mario-f halite-cicd admin"),
+            Some(AdminAction::AccessDecide {
+                login: "mario-f".into(),
+                client: "halite-cicd".into(),
+                role: "admin".into(),
+                approve: false
+            })
+        );
+        assert_eq!(a("access approve mario-f halite-cicd"), None);
+    }
 
     #[test]
     fn parses_the_commands() {

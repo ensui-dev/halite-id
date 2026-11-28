@@ -65,8 +65,15 @@ async fn signed_in(s: &Site) -> (String, String) {
     .await
     .unwrap();
     let secret = totp::base32_encode(&totp::new_secret());
-    let step =
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() / totp::STEP;
+    // Never in a step's last seconds: setup sends the previous step's code, which must still
+    // be inside the server's one-step window when it's checked.
+    let step = loop {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        if now % totp::STEP < totp::STEP - 5 {
+            break now / totp::STEP;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    };
     let code = |st: u64| format!("{:06}", totp::code_at(&totp::base32_decode(&secret).unwrap(), st));
     accounts::complete_setup(&s.pool, &link, "a long enough passphrase".into(), &secret, &code(step - 1))
         .await
@@ -560,4 +567,67 @@ async fn logout_returns_only_to_the_apps_own_sites() {
             .await;
     assert_eq!((status, loc), (StatusCode::OK, None), "elsewhere: no redirect");
     assert!(page.contains("signed out of Halite ID"));
+}
+
+#[tokio::test]
+async fn app_roles_gate_sign_in_and_reach_the_tokens() {
+    use halite_id::access::{self, Approval};
+    let s = site().await;
+    let (cookie, _) = signed_in(&s).await;
+    let ask = || {
+        auth(
+            "app",
+            "dev.ensui.halite:/callback",
+            &format!("&code_challenge={CHALLENGE}&code_challenge_method=S256"),
+        )
+    };
+    let exchange = |code: String| {
+        format!(
+            "grant_type=authorization_code&client_id=app&code={code}&redirect_uri=dev.ensui.halite%3A%2Fcallback&code_verifier={VERIFIER}"
+        )
+    };
+    for g in ["app-admins", "app-users"] {
+        halite_id::groups::add(&s.pool, g, "").await.unwrap();
+    }
+    access::set_role(&s.pool, "app", "admin", &["app-admins".into()], Approval::Admin).await.unwrap();
+    access::set_role(&s.pool, "app", "user", &["app-users".into()], Approval::Auto).await.unwrap();
+
+    // In no granting group: no access, and prompt=none tells the app.
+    let (status, _, body) = get(&s, Some(&cookie), &ask()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body.contains("doesn't have access to <strong>Halite app</strong>"), "{body}");
+    let (_, loc, _) = get(&s, Some(&cookie), &format!("{}&prompt=none", ask())).await;
+    assert_eq!(query_of(&loc.unwrap(), "error").as_deref(), Some("access_denied"));
+
+    // An admin-approved role: waits, then works once approved.
+    halite_id::groups::add_member(&s.pool, "app-admins", "mario-f").await.unwrap();
+    let (status, _, body) = get(&s, Some(&cookie), &ask()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body.contains("Waiting for approval") && body.contains("(admin)"), "{body}");
+    assert_eq!(access::requests(&s.pool, true).await.unwrap().len(), 1);
+    access::decide_request(&s.pool, "mario-f", "app", "admin", true, "ensui").await.unwrap();
+    let (_, loc, _) = get(&s, Some(&cookie), &ask()).await;
+    let code = query_of(&loc.unwrap(), "code").expect("a code once approved");
+    let (status, tokens) = token(&s, None, &exchange(code)).await;
+    assert_eq!(status, StatusCode::OK, "{tokens}");
+    let claims = verified_claims(&s, tokens["id_token"].as_str().unwrap()).await;
+    assert_eq!(claims["roles"], serde_json::json!(["admin"]));
+
+    // Roles follow the groups at refresh; with none left, the refresh is refused.
+    halite_id::groups::add_member(&s.pool, "app-users", "mario-f").await.unwrap();
+    let refresh = |t: &str| format!("grant_type=refresh_token&client_id=app&refresh_token={t}");
+    let (status, next) = token(&s, None, &refresh(tokens["refresh_token"].as_str().unwrap())).await;
+    assert_eq!(status, StatusCode::OK, "{next}");
+    assert_eq!(
+        verified_claims(&s, next["id_token"].as_str().unwrap()).await["roles"],
+        serde_json::json!(["admin", "user"])
+    );
+    halite_id::groups::remove_member(&s.pool, "app-admins", "mario-f").await.unwrap();
+    halite_id::groups::remove_member(&s.pool, "app-users", "mario-f").await.unwrap();
+    let (status, body) = token(&s, None, &refresh(next["refresh_token"].as_str().unwrap())).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "{body}");
+
+    let audited = halite_audit::recent(&s.pool, 50).await.unwrap();
+    assert!(audited.iter().any(|e| e.action == "oidc.access" && e.outcome == "denied"));
+    assert!(audited.iter().any(|e| e.action == "oidc.access.request"));
 }
