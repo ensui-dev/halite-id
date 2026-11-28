@@ -15,6 +15,7 @@ halite-core.workspace = true
 halite-ui.workspace = true
 axum.workspace = true
 maud.workspace = true
+ring.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true

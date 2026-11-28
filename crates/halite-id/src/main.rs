@@ -191,12 +191,11 @@ async fn serve(config: Config) -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(config.web.listen)
         .await
         .map_err(|e| format!("cannot listen on {}: {e}", config.web.listen))?;
-    let app = router(AppState::new(
-        pool.clone(),
-        ABOUT,
-        &config.web.public_url,
-        config.web.client_ip_header.as_deref(),
-    ));
+    let keys = halite_id::secrets::Sealer::load_or_create(&config.data_dir).map_err(|e| e.to_string())?;
+    let app = router(
+        AppState::new(pool.clone(), ABOUT, &config.web.public_url, config.web.client_ip_header.as_deref())
+            .with_keys(std::sync::Arc::new(keys)),
+    );
     info!("{ABOUT}: on http://{} (public {})", config.web.listen, config.web.public_url);
     axum::serve(listener, app).with_graceful_shutdown(wait_for_signal()).await.map_err(|e| e.to_string())?;
     pool.close().await;

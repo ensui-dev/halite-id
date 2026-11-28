@@ -491,6 +491,7 @@ dependencies = [
  "halite-ui",
  "http-body-util",
  "maud",
+ "ring",
  "rustix",
  "serde",
  "serde_json",

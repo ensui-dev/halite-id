@@ -36,6 +36,8 @@ pub struct AppState {
     pub limits: crate::signin::SharedLimits,
     /// Password hashes computed at once (each takes 19 MiB for a moment).
     pub hash_slots: Arc<tokio::sync::Semaphore>,
+    /// Seals the signing keys and other stored secrets (from `<data_dir>/secret.key`).
+    pub keys: Option<Arc<crate::secrets::Sealer>>,
 }
 
 impl AppState {
@@ -55,7 +57,15 @@ impl AppState {
                 .map(|h| HeaderName::from_bytes(h.as_bytes()).expect("valid header name")),
             limits: Arc::default(),
             hash_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            keys: None,
         }
+    }
+
+    /// The same state, able to sign tokens (keys sealed with this `secret.key`).
+    #[must_use]
+    pub fn with_keys(mut self, keys: Arc<crate::secrets::Sealer>) -> Self {
+        self.keys = Some(keys);
+        self
     }
 }
 
@@ -78,6 +88,7 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::signin::routes())
         .merge(crate::account_pages::routes())
         .merge(crate::group_pages::routes())
+        .merge(crate::oidc::routes())
         .fallback(not_found)
         .layer(axum::middleware::from_fn_with_state(state.clone(), crate::signin::check_origin))
         .with_state(state);
