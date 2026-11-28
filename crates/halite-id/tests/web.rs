@@ -10,7 +10,7 @@ use tower::ServiceExt;
 async fn app() -> (axum::Router, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let pool = db::open(&dir.path().join("data")).await.unwrap();
-    (router(AppState::new(pool, About::new("halite-id", "0.1.0"), "https://id.example.net")), dir)
+    (router(AppState::new(pool, About::new("halite-id", "0.1.0"), "https://id.example.net", None)), dir)
 }
 
 #[tokio::test]
@@ -25,12 +25,15 @@ async fn health_and_pages_carry_the_shared_hardening() {
     let body = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
     assert!(body.contains(r#""status":"ok""#) && body.contains(r#""name":"halite-id""#));
 
-    let page = app.clone().oneshot(Request::get("/").body(Body::empty()).unwrap()).await.unwrap();
+    let home = app.clone().oneshot(Request::get("/").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(home.status(), StatusCode::SEE_OTHER, "signed-out visitors go to sign-in");
+    assert_eq!(home.headers()[header::LOCATION], "/login");
+    let page = app.clone().oneshot(Request::get("/login").body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(page.status(), StatusCode::OK);
     let html = String::from_utf8(page.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
     assert!(
-        html.contains("<title>Halite ID · Halite ID</title>")
-            && html.contains(&halite_ui::assets::STYLESHEET.path)
+        html.contains("· Halite ID</title>") && html.contains(&halite_ui::assets::STYLESHEET.path),
+        "{html}"
     );
     let css = app
         .clone()

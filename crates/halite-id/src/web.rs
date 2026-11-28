@@ -1,11 +1,12 @@
 //! The web server: shared Halite hardening (halite-ui), the public pages and the health
 //! report. Sign-in and the OpenID Connect endpoints arrive in E2 and E3.
 
+use std::sync::Arc;
+
 use axum::Router;
-use axum::extract::{Request, State};
-use axum::http::{StatusCode, header};
-use axum::middleware::Next;
-use axum::response::{Html, IntoResponse, Response};
+use axum::extract::State;
+use axum::http::{HeaderMap, HeaderName, StatusCode, header};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::get;
 use halite_core::{About, Check, Health, Status};
 use halite_ui::{Markup, html};
@@ -27,32 +28,45 @@ pub struct AppState {
     pub public_origin: String,
     /// Whether the public URL is HTTPS (secure cookies, HSTS).
     pub https: bool,
+    /// The public URL (links in setup messages; the OpenID Connect issuer).
+    pub public_url: String,
+    /// Header carrying the client's address from a trusted proxy (e.g. `CF-Connecting-IP`).
+    pub client_ip_header: Option<HeaderName>,
+    /// Sign-in lockouts.
+    pub limits: crate::signin::SharedLimits,
+    /// Password hashes computed at once (each takes 19 MiB for a moment).
+    pub hash_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
     /// The state for a database and public URL.
+    ///
+    /// # Panics
+    /// If `client_ip_header` isn't a valid header name (validated with the config).
     #[must_use]
-    pub fn new(db: SqlitePool, about: About, public_url: &str) -> Self {
+    pub fn new(db: SqlitePool, about: About, public_url: &str, client_ip_header: Option<&str>) -> Self {
         Self {
             db,
             about,
             public_origin: halite_ui::web::origin_of(public_url),
             https: public_url.starts_with("https://"),
+            public_url: public_url.trim_end_matches('/').to_owned(),
+            client_ip_header: client_ip_header
+                .map(|h| HeaderName::from_bytes(h.as_bytes()).expect("valid header name")),
+            limits: Arc::default(),
+            hash_slots: Arc::new(tokio::sync::Semaphore::new(2)),
         }
     }
 }
 
-fn html_response(status: StatusCode, page: Markup) -> Response {
-    (status, [(header::CACHE_CONTROL, "no-store")], Html(page.into_string())).into_response()
+/// A page for people who aren't signed in.
+pub(crate) fn page(title: &str, content: &Markup) -> Markup {
+    halite_ui::public_page(APP, title, content)
 }
 
-/// State-changing requests must come from this site (see `halite_ui::web::same_origin`).
-async fn check_origin(State(state): State<AppState>, request: Request, next: Next) -> Response {
-    if !halite_ui::web::same_origin(request.method(), request.headers(), &state.public_origin) {
-        return (StatusCode::FORBIDDEN, "Forbidden: this request didn't come from this site.")
-            .into_response();
-    }
-    next.run(request).await
+/// An HTML response that browsers mustn't store (pages may show private data).
+pub(crate) fn html_response(status: StatusCode, page: Markup) -> Response {
+    (status, [(header::CACHE_CONTROL, "no-store")], Html(page.into_string())).into_response()
 }
 
 /// The router with every route and layer.
@@ -61,18 +75,25 @@ pub fn router(state: AppState) -> Router {
     let app = halite_ui::web::asset_routes()
         .route("/", get(home))
         .route("/healthz", get(healthz))
+        .merge(crate::signin::routes())
         .fallback(not_found)
-        .layer(axum::middleware::from_fn_with_state(state.clone(), check_origin))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), crate::signin::check_origin))
         .with_state(state);
     halite_ui::web::harden(app, https)
 }
 
-async fn home() -> Response {
-    let body = html! {
-        h1 { "Halite ID" }
-        p { "Single sign-on for the Halite suite. Sign-in arrives soon." }
-    };
-    html_response(StatusCode::OK, halite_ui::public_page(APP, "Halite ID", &body))
+async fn home(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    match crate::signin::current(&state, &headers).await {
+        Some((_, s)) if s.stage == "full" => {
+            let body = html! {
+                h1 { "Halite ID" }
+                p { "Signed in as " strong { (s.user.display_name) } " (" (s.user.login) ")." }
+            };
+            html_response(StatusCode::OK, crate::ui::app_page("Halite ID", &s, crate::ui::Nav::Home, &body))
+        }
+        Some(_) => Redirect::to("/login/code").into_response(),
+        None => Redirect::to("/login").into_response(),
+    }
 }
 
 async fn healthz(State(state): State<AppState>) -> Response {

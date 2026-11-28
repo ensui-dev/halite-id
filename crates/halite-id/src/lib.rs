@@ -5,6 +5,8 @@ pub mod accounts;
 pub mod config;
 pub mod db;
 pub mod groups;
+pub mod signin;
+pub mod ui;
 pub mod web;
 
 pub use config::Config;
