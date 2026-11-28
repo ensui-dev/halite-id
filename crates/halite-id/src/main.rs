@@ -4,13 +4,24 @@
 //! - `halite-id check [--config PATH]`: validate the configuration
 //! - `halite-id serve [--config PATH]`: open the database (applying migrations) and serve
 //!   until SIGTERM or Ctrl-C. Log level from `HALITE_LOG`.
+//!
+//! Administration (run as the data directory's owner, e.g. `sudo -u halite-id …`; every
+//! change is audited):
+//! - `halite-id user add <login> --email EMAIL --name "NAME" [--admin]`: prints a one-time
+//!   setup link (password and two-factor)
+//! - `halite-id user reset|disable <login>` and `halite-id user list`
+//! - `halite-id group add <name> [--description TEXT]`, `group remove <name>`, `group list`
+//! - `halite-id group join|leave <group> <login>`, `group members <group>`
+//! - `halite-id audit [--limit N]`: the latest audit events
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use halite_audit::{Event, Outcome};
 use halite_core::About;
+use halite_id::accounts::{self, NewUser, Role};
 use halite_id::config::{self, Config};
-use halite_id::{AppState, db, router};
+use halite_id::{AppState, db, groups, router};
 use tracing::{error, info};
 
 const ABOUT: About = About::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
@@ -20,7 +31,76 @@ enum Command {
     Version,
     Check { config: PathBuf },
     Serve { config: PathBuf },
+    Admin { config: PathBuf, action: AdminAction },
     Usage,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AdminAction {
+    UserAdd { login: String, email: String, name: String, admin: bool },
+    UserReset(String),
+    UserDisable(String),
+    UserList,
+    GroupAdd { name: String, description: String },
+    GroupRemove(String),
+    GroupList,
+    GroupJoin { group: String, login: String },
+    GroupLeave { group: String, login: String },
+    GroupMembers(String),
+    Audit(i64),
+}
+
+/// Splits trailing `--config PATH` off the arguments.
+fn split_config(args: &[String]) -> (&[String], Option<PathBuf>) {
+    match args {
+        [rest @ .., flag, path] if flag == "--config" => (rest, Some(PathBuf::from(path))),
+        rest => (rest, None),
+    }
+}
+
+/// `user add`'s options in any order: `--email E`, `--name N`, `--admin`.
+fn user_add(login: &str, mut rest: &[String]) -> Option<AdminAction> {
+    let (mut email, mut name, mut admin) = (None, None, false);
+    loop {
+        match rest {
+            [] => break,
+            [flag, v, more @ ..] if flag == "--email" => (email, rest) = (Some(v.clone()), more),
+            [flag, v, more @ ..] if flag == "--name" => (name, rest) = (Some(v.clone()), more),
+            [flag, more @ ..] if flag == "--admin" => (admin, rest) = (true, more),
+            _ => return None,
+        }
+    }
+    Some(AdminAction::UserAdd { login: login.to_owned(), email: email?, name: name?, admin })
+}
+
+fn admin_action(args: &[String]) -> Option<AdminAction> {
+    let s = |v: &String| v.clone();
+    Some(match args {
+        [c, a, login, rest @ ..] if c == "user" && a == "add" => return user_add(login, rest),
+        [c, a, login] if c == "user" && a == "reset" => AdminAction::UserReset(s(login)),
+        [c, a, login] if c == "user" && a == "disable" => AdminAction::UserDisable(s(login)),
+        [c, a] if c == "user" && a == "list" => AdminAction::UserList,
+        [c, a, name] if c == "group" && a == "add" => {
+            AdminAction::GroupAdd { name: s(name), description: String::new() }
+        }
+        [c, a, name, flag, d] if c == "group" && a == "add" && flag == "--description" => {
+            AdminAction::GroupAdd { name: s(name), description: s(d) }
+        }
+        [c, a, name] if c == "group" && a == "remove" => AdminAction::GroupRemove(s(name)),
+        [c, a] if c == "group" && a == "list" => AdminAction::GroupList,
+        [c, a, group, login] if c == "group" && a == "join" => {
+            AdminAction::GroupJoin { group: s(group), login: s(login) }
+        }
+        [c, a, group, login] if c == "group" && a == "leave" => {
+            AdminAction::GroupLeave { group: s(group), login: s(login) }
+        }
+        [c, a, g] if c == "group" && a == "members" => AdminAction::GroupMembers(s(g)),
+        [c] if c == "audit" => AdminAction::Audit(50),
+        [c, flag, n] if c == "audit" && flag == "--limit" => {
+            AdminAction::Audit(n.parse().ok().filter(|n| (1..=10_000).contains(n))?)
+        }
+        _ => return None,
+    })
 }
 
 fn parse(args: &[String]) -> Command {
@@ -37,13 +117,27 @@ fn parse(args: &[String]) -> Command {
         [cmd, rest @ ..] if cmd == "serve" => {
             config(rest).map_or(Command::Usage, |config| Command::Serve { config })
         }
-        _ => Command::Usage,
+        rest => {
+            let (args, path) = split_config(rest);
+            match admin_action(args) {
+                Some(action) => Command::Admin {
+                    config: path.unwrap_or_else(|| PathBuf::from(config::DEFAULT_PATH)),
+                    action,
+                },
+                None => Command::Usage,
+            }
+        }
     }
 }
 
 fn usage() -> String {
     format!(
-        "usage: {0} --version\n       {0} check [--config PATH]\n       {0} serve [--config PATH]\n(default config {1})",
+        "usage: {0} --version\n       {0} check [--config PATH]\n       {0} serve [--config PATH]\n       \
+         {0} user add <login> --email EMAIL --name NAME [--admin] [--config PATH]\n       \
+         {0} user reset|disable <login> [--config PATH]\n       {0} user list [--config PATH]\n       \
+         {0} group add <name> [--description TEXT] [--config PATH]\n       {0} group remove <name> [--config PATH]\n       \
+         {0} group list [--config PATH]\n       {0} group join|leave <group> <login> [--config PATH]\n       \
+         {0} group members <group> [--config PATH]\n       {0} audit [--limit N] [--config PATH]\n(default config {1})",
         ABOUT.name,
         config::DEFAULT_PATH
     )
@@ -105,6 +199,185 @@ async fn serve(config: Config) -> Result<(), String> {
     Ok(())
 }
 
+fn wrong_user(data_dir: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let owner = std::fs::metadata(data_dir).ok()?.uid();
+    let me = rustix::process::geteuid().as_raw();
+    (me != owner).then(|| {
+        format!(
+            "{} belongs to another user (uid {owner}); run admin commands as that user, e.g. `sudo -u halite-id halite-id ...`",
+            data_dir.display()
+        )
+    })
+}
+
+async fn audit_cli(pool: &sqlx::SqlitePool, action: &str, target: &str, detail: Option<&str>) {
+    let actor = halite_audit::cli_actor();
+    halite_audit::record(
+        pool,
+        Event { actor: &actor, action, target: Some(target), outcome: Outcome::Ok, address: None, detail },
+    )
+    .await;
+}
+
+async fn user_admin(pool: &sqlx::SqlitePool, config: &Config, action: AdminAction) -> Result<(), String> {
+    let link = |token: &str| format!("{}/setup/{token}", config.web.public_url);
+    let hours = accounts::SETUP_LIFETIME.as_secs() / 3600;
+    match action {
+        AdminAction::UserAdd { login, email, name, admin } => {
+            let role = if admin { Role::Admin } else { Role::Member };
+            let token =
+                accounts::add(pool, &NewUser { login: &login, display_name: &name, email: &email, role })
+                    .await
+                    .map_err(|x| x.to_string())?;
+            audit_cli(pool, "user.add", &login, Some(role.as_str())).await;
+            println!(
+                "User {login} added ({}). Send them this link, valid {hours} hour(s), to choose a password and set up two-factor:\n\n  {}\n",
+                role.as_str(),
+                link(&token)
+            );
+        }
+        AdminAction::UserReset(login) => {
+            let token = accounts::reset(pool, &login).await.map_err(|x| x.to_string())?;
+            audit_cli(pool, "user.reset", &login, None).await;
+            println!(
+                "{login}'s password and two-factor were cleared and their sessions ended. New setup link, valid {hours} hour(s):\n\n  {}\n",
+                link(&token)
+            );
+        }
+        AdminAction::UserDisable(login) => {
+            accounts::disable(pool, &login).await.map_err(|x| x.to_string())?;
+            audit_cli(pool, "user.disable", &login, None).await;
+            println!("{login} disabled and signed out everywhere (re-enable with `user reset`).");
+        }
+        AdminAction::UserList => {
+            let all = accounts::list(pool).await.map_err(|x| x.to_string())?;
+            if all.is_empty() {
+                println!(
+                    "No users yet: add one with `halite-id user add <login> --email … --name … --admin`."
+                );
+            }
+            for u in all {
+                let state = if u.disabled_at.is_some() {
+                    "disabled"
+                } else if u.ready {
+                    "active"
+                } else {
+                    "setup pending"
+                };
+                println!("{}: {} <{}>, {}, {state}", u.login, u.display_name, u.email, u.role);
+            }
+        }
+        _ => unreachable!("only user actions reach user_admin"),
+    }
+    Ok(())
+}
+
+async fn group_admin(pool: &sqlx::SqlitePool, action: AdminAction) -> Result<(), String> {
+    let e = |x: groups::GroupError| x.to_string();
+    match action {
+        AdminAction::GroupAdd { name, description } => {
+            groups::add(pool, &name, &description).await.map_err(e)?;
+            audit_cli(pool, "group.add", &name, None).await;
+            println!("Group {name} added.");
+        }
+        AdminAction::GroupRemove(name) => {
+            if !groups::remove(pool, &name).await.map_err(e)? {
+                return Err(format!("no group {name}"));
+            }
+            audit_cli(pool, "group.remove", &name, None).await;
+            println!("Group {name} removed.");
+        }
+        AdminAction::GroupList => {
+            let all = groups::list(pool).await.map_err(e)?;
+            if all.is_empty() {
+                println!("No groups yet: add one with `halite-id group add <name>`.");
+            }
+            for g in all {
+                let what =
+                    if g.description.is_empty() { String::new() } else { format!(" ({})", g.description) };
+                println!("{}: {} member(s){what}", g.name, g.members);
+            }
+        }
+        AdminAction::GroupJoin { group, login } => {
+            groups::add_member(pool, &group, &login).await.map_err(e)?;
+            audit_cli(pool, "group.join", &group, Some(&login)).await;
+            println!("{login} is in {group}.");
+        }
+        AdminAction::GroupLeave { group, login } => {
+            if groups::remove_member(pool, &group, &login).await.map_err(e)? {
+                audit_cli(pool, "group.leave", &group, Some(&login)).await;
+            }
+            println!("{login} is not in {group}.");
+        }
+        AdminAction::GroupMembers(group) => {
+            for login in groups::members(pool, &group).await.map_err(e)? {
+                println!("{login}");
+            }
+        }
+        _ => unreachable!("only group actions reach group_admin"),
+    }
+    Ok(())
+}
+
+async fn run_admin(config: &Config, action: AdminAction) -> Result<(), String> {
+    let pool = db::open(&config.data_dir).await.map_err(|e| e.to_string())?;
+    let result = match action {
+        a @ (AdminAction::UserAdd { .. }
+        | AdminAction::UserReset(_)
+        | AdminAction::UserDisable(_)
+        | AdminAction::UserList) => user_admin(&pool, config, a).await,
+        AdminAction::Audit(limit) => {
+            let mut entries = halite_audit::recent(&pool, limit).await.map_err(|e| e.to_string())?;
+            entries.reverse();
+            for x in entries {
+                let detail = x.detail.map_or(String::new(), |d| format!(" ({d})"));
+                let from = x.address.map_or(String::new(), |a| format!(" from {a}"));
+                println!(
+                    "#{} {}: {} {} {} {}{from}{detail}",
+                    x.id,
+                    x.at,
+                    x.actor,
+                    x.action,
+                    x.target.unwrap_or_default(),
+                    x.outcome
+                );
+            }
+            Ok(())
+        }
+        a => group_admin(&pool, a).await,
+    };
+    pool.close().await;
+    result
+}
+
+/// Loads the configuration and runs an admin command on a small runtime.
+fn admin(path: &Path, action: AdminAction) -> ExitCode {
+    let config = match Config::load(path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(problem) = wrong_user(&config.data_dir) {
+        eprintln!("{problem}");
+        return ExitCode::FAILURE;
+    }
+    let result = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())
+        .and_then(|rt| rt.block_on(run_admin(&config, action)));
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse(&args) {
@@ -141,6 +414,7 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Command::Admin { config, action } => admin(&config, action),
         Command::Usage => {
             eprintln!("{}", usage());
             ExitCode::from(2)
@@ -162,5 +436,47 @@ mod tests {
             Command::Check { config: PathBuf::from("/c") }
         );
         assert_eq!(parse(&args(&["serve", "extra"])), Command::Usage);
+        let d = || PathBuf::from(config::DEFAULT_PATH);
+        assert_eq!(
+            parse(&args(&[
+                "user",
+                "add",
+                "mario-f",
+                "--name",
+                "Mario F",
+                "--email",
+                "m@example.net",
+                "--admin"
+            ])),
+            Command::Admin {
+                config: d(),
+                action: AdminAction::UserAdd {
+                    login: "mario-f".into(),
+                    email: "m@example.net".into(),
+                    name: "Mario F".into(),
+                    admin: true
+                }
+            }
+        );
+        assert_eq!(
+            parse(&args(&["user", "add", "mario-f", "--name", "Mario F"])),
+            Command::Usage,
+            "email is required"
+        );
+        assert_eq!(
+            parse(&args(&["group", "join", "deployers", "mario-f", "--config", "/c"])),
+            Command::Admin {
+                config: PathBuf::from("/c"),
+                action: AdminAction::GroupJoin { group: "deployers".into(), login: "mario-f".into() }
+            }
+        );
+        assert_eq!(parse(&args(&["audit", "--limit", "0"])), Command::Usage);
+        assert_eq!(
+            parse(&args(&["group", "add", "ops", "--description", "Operators"])),
+            Command::Admin {
+                config: d(),
+                action: AdminAction::GroupAdd { name: "ops".into(), description: "Operators".into() }
+            }
+        );
     }
 }
