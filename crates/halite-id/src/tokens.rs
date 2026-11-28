@@ -170,13 +170,14 @@ pub fn s256(verifier: &str) -> String {
 
 /// The ID token's and userinfo's claims for a user and the granted scopes.
 async fn claims_for(pool: &SqlitePool, user_id: i64, scope: &str) -> Option<(Value, String)> {
-    let row: Option<(String, String, String, Option<i64>)> =
-        sqlx::query_as("SELECT login, display_name, email, disabled_at FROM users WHERE id = ?")
-            .bind(user_id)
-            .fetch_optional(pool)
-            .await
-            .ok()?;
-    let (login, name, email, disabled) = row?;
+    let row: Option<(String, String, String, bool, Option<i64>)> = sqlx::query_as(
+        "SELECT login, display_name, email, email_verified, disabled_at FROM users WHERE id = ?",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .ok()?;
+    let (login, name, email, email_verified, disabled) = row?;
     if disabled.is_some() {
         return None;
     }
@@ -188,8 +189,9 @@ async fn claims_for(pool: &SqlitePool, user_id: i64, scope: &str) -> Option<(Val
     }
     if scopes.contains(&"email") {
         claims["email"] = json!(email);
-        // Addresses are entered by an admin or the person themselves while signed in.
-        claims["email_verified"] = json!(true);
+        // True only for addresses an admin entered; a self-chosen address isn't vouched
+        // for, so apps mustn't link accounts by it.
+        claims["email_verified"] = json!(email_verified);
     }
     if scopes.contains(&"groups") {
         claims["groups"] = json!(crate::groups::of_user(pool, user_id).await.ok()?);

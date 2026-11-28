@@ -474,3 +474,34 @@ async fn refresh_tokens_rotate_and_reuse_ends_the_sign_in() {
     .await;
     assert_eq!(disabled_refresh["error"], "invalid_grant", "disabled users can't refresh");
 }
+
+#[tokio::test]
+async fn a_self_chosen_email_is_not_sent_as_verified() {
+    let s = site().await;
+    let (cookie, _) = signed_in(&s).await;
+    let exchange = |code: String| {
+        format!(
+            "grant_type=authorization_code&client_id=app&code={code}&redirect_uri=dev.ensui.halite%3A%2Fcallback&code_verifier={VERIFIER}"
+        )
+    };
+    let (_, body) = token(&s, None, &exchange(app_code(&s, &cookie).await)).await;
+    let claims = verified_claims(&s, body["id_token"].as_str().unwrap()).await;
+    assert_eq!(claims["email_verified"], true, "an address an admin entered is vouched for");
+
+    accounts::update_profile(&s.pool, "mario-f", "Mario F", "mario@example.net").await.unwrap();
+    let (_, body) = token(&s, None, &exchange(app_code(&s, &cookie).await)).await;
+    assert_eq!(
+        verified_claims(&s, body["id_token"].as_str().unwrap()).await["email_verified"],
+        true,
+        "saving the same address keeps it"
+    );
+
+    accounts::update_profile(&s.pool, "mario-f", "Mario F", "someone-else@example.net").await.unwrap();
+    let (_, body) = token(&s, None, &exchange(app_code(&s, &cookie).await)).await;
+    let claims = verified_claims(&s, body["id_token"].as_str().unwrap()).await;
+    assert_eq!(
+        (claims["email"].as_str(), claims["email_verified"].as_bool()),
+        (Some("someone-else@example.net"), Some(false)),
+        "a self-chosen address isn't"
+    );
+}

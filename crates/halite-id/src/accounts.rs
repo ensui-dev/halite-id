@@ -223,7 +223,8 @@ pub async fn add(pool: &SqlitePool, user: &NewUser<'_>) -> Result<String, Accoun
     setup_link(pool, user.login).await
 }
 
-/// Changes a user's display name and email.
+/// Changes a user's display name and email (by the user themselves). A changed email is
+/// no longer vouched for (`email_verified` becomes false); the same email keeps its state.
 ///
 /// # Errors
 /// [`AccountError::Invalid`], [`AccountError::Exists`] (email taken) or
@@ -235,8 +236,12 @@ pub async fn update_profile(
     email: &str,
 ) -> Result<(), AccountError> {
     check_user(login, display_name, email)?;
-    let r = sqlx::query("UPDATE users SET display_name = ?, email = ? WHERE login = ?")
+    let r = sqlx::query(
+        "UPDATE users SET display_name = ?, \
+         email_verified = CASE WHEN email = ? COLLATE NOCASE THEN email_verified ELSE 0 END, email = ? WHERE login = ?",
+    )
         .bind(display_name.trim())
+        .bind(email)
         .bind(email)
         .bind(login)
         .execute(pool)
