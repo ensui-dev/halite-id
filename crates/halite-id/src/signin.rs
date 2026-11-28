@@ -41,6 +41,18 @@ pub struct Limits {
 /// Shared handle to the lockouts.
 pub type SharedLimits = Arc<Mutex<Limits>>;
 
+/// The signed-in (full) session, or the redirect to sign in (or to the code step).
+///
+/// # Errors
+/// The redirect to show instead.
+pub async fn require(state: &AppState, headers: &HeaderMap) -> Result<Session, Box<Response>> {
+    match current(state, headers).await {
+        Some((_, s)) if s.stage == "full" => Ok(s),
+        Some(_) => Err(Box::new(Redirect::to("/login/code").into_response())),
+        None => Err(Box::new(Redirect::to("/login").into_response())),
+    }
+}
+
 /// The routes of this module.
 pub fn routes() -> Router<AppState> {
     Router::new()

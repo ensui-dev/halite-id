@@ -605,7 +605,10 @@ pub async fn active_admins(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
 
 /// Checks a user's current password and a fresh code (marking the code used), for
 /// changes to the account itself.
-async fn reauthenticate(
+///
+/// # Errors
+/// [`AccountError::SignIn`] for a wrong password or code.
+pub async fn reauthenticate(
     pool: &SqlitePool,
     user_id: i64,
     given: String,

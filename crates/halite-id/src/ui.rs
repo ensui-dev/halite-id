@@ -1,7 +1,7 @@
 //! Halite ID's page frame: the shared Halite UI with this app's name, navigation and
 //! signed-in user.
 
-pub use halite_ui::{Markup, NavItem, Shell, icon, qr};
+pub use halite_ui::{Markup, NavItem, Shell, Tone, ago, badge, card, empty, html, icon, qr, table};
 
 use crate::accounts::{Role, Session};
 

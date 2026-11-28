@@ -76,6 +76,8 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(home))
         .route("/healthz", get(healthz))
         .merge(crate::signin::routes())
+        .merge(crate::account_pages::routes())
+        .merge(crate::group_pages::routes())
         .fallback(not_found)
         .layer(axum::middleware::from_fn_with_state(state.clone(), crate::signin::check_origin))
         .with_state(state);
