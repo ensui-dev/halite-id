@@ -51,7 +51,7 @@ impl Browser {
         if let Some(set) = resp.headers().get(header::SET_COOKIE) {
             let set = set.to_str().unwrap();
             assert!(
-                set.contains("HttpOnly") && set.contains("SameSite=Strict") && set.contains("Path=/"),
+                set.contains("HttpOnly") && set.contains("SameSite=Lax") && set.contains("Path=/"),
                 "{set}"
             );
             let pair = set.split(';').next().unwrap().to_owned();
@@ -459,4 +459,44 @@ async fn recovery_codes_sign_in_once_each() {
     let events = halite_audit::recent(&b.pool, 20).await.unwrap();
     assert!(events.iter().any(|e| e.action == "signin.recovery" && e.outcome == "ok"));
     assert!(events.iter().any(|e| e.action == "signin.recovery" && e.outcome == "denied"));
+}
+
+#[test]
+fn next_only_ever_points_into_this_site() {
+    use halite_id::signin::safe_next;
+    assert_eq!(
+        safe_next(Some("/authorize?client_id=forgejo&state=x")),
+        "/authorize?client_id=forgejo&state=x"
+    );
+    assert_eq!(safe_next(Some("/")), "/");
+    for bad in ["https://evil.example/", "//evil.example/x", "/\\evil.example", "evil", "", "/a\nb"] {
+        assert_eq!(safe_next(Some(bad)), "/", "{bad:?}");
+    }
+    assert_eq!(safe_next(None), "/");
+}
+
+#[tokio::test]
+async fn signing_in_returns_to_where_the_app_sent_you() {
+    let mut b = Browser::new().await;
+    let secret = set_up(&mut b, "mario-f").await;
+    let next = "/authorize?client_id=forgejo&state=abc";
+    let page = b.get("/login?next=%2Fauthorize%3Fclient_id%3Dforgejo%26state%3Dabc").await;
+    assert!(
+        page.body.contains(r#"name="next" value="/authorize?client_id=forgejo&amp;state=abc""#),
+        "{}",
+        page.body
+    );
+    let p = b
+        .post("/login", &[("login", "mario-f"), ("password", "a long enough passphrase"), ("next", next)])
+        .await;
+    assert_eq!(
+        p.location.as_deref(),
+        Some("/login/code?next=%2Fauthorize%3Fclient_id%3Dforgejo%26state%3Dabc")
+    );
+    let p = b.post("/login/code", &[("code", &code(&secret, 0)), ("next", next)]).await;
+    assert_eq!(p.location.as_deref(), Some(next), "back to the app's request");
+    let again = b.get("/login?next=%2Fauthorize%3Fx%3D1").await;
+    assert_eq!(again.location.as_deref(), Some("/authorize?x=1"), "already signed in: straight back");
+    let evil = b.post("/login/code", &[("code", "123456"), ("next", "https://evil.example/")]).await;
+    assert_ne!(evil.location.as_deref(), Some("https://evil.example/"));
 }

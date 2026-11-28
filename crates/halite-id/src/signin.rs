@@ -3,10 +3,11 @@
 //!
 //! - Every state-changing request (POST, PUT, PATCH, DELETE) must carry an `Origin`
 //!   header equal to Halite ID's own origin; others get 403. Together with
-//!   `SameSite=Strict` cookies this stops cross-site form posts, also on the sign-in
+//!   the Origin check this stops cross-site form posts, also on the sign-in
 //!   forms (which have no session yet).
 //! - Forms of signed-in users also carry the session's CSRF token.
-//! - The session cookie is `HttpOnly`, `SameSite=Strict`, `Path=/`, and over HTTPS
+//! - The session cookie is `HttpOnly`, `SameSite=Lax` (sent when an app sends someone
+//!   here to sign in, a top-level navigation; never on cross-site posts), `Path=/`, and over HTTPS
 //!   `Secure` with the `__Host-` prefix (so no subdomain can set or read it).
 //! - Repeated failures lock out the login and the client address separately (see
 //!   halite-auth's limiter); locked attempts get 429 without checking the password.
@@ -14,7 +15,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-use axum::extract::{FromRequestParts, Path, Request, State};
+use axum::extract::{FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::Next;
@@ -70,12 +71,12 @@ pub const fn cookie_name(https: bool) -> &'static str {
 
 fn set_cookie(state: &AppState, value: &str) -> String {
     let secure = if state.https { "; Secure" } else { "" };
-    format!("{}={value}; Path=/; HttpOnly; SameSite=Strict{secure}", cookie_name(state.https))
+    format!("{}={value}; Path=/; HttpOnly; SameSite=Lax{secure}", cookie_name(state.https))
 }
 
 fn clear_cookie(state: &AppState) -> String {
     let secure = if state.https { "; Secure" } else { "" };
-    format!("{}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{secure}", cookie_name(state.https))
+    format!("{}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure}", cookie_name(state.https))
 }
 
 /// The session cookie's value in a request, if any.
@@ -175,9 +176,11 @@ fn minutes(d: std::time::Duration) -> u64 {
 struct LoginForm {
     login: String,
     password: String,
+    #[serde(default)]
+    next: Option<String>,
 }
 
-fn login_form(error: Option<&str>, login: &str) -> Markup {
+fn login_form(error: Option<&str>, login: &str, next: &str) -> Markup {
     form_page(
         "Sign in",
         error,
@@ -187,17 +190,68 @@ fn login_form(error: Option<&str>, login: &str) -> Markup {
                 input #login name="login" autocomplete="username" required value=(login) autofocus;
                 label for="password" { "Password" }
                 input #password name="password" type="password" autocomplete="current-password" required;
+                input type="hidden" name="next" value=(next);
                 button type="submit" { "Continue" }
             }
         },
     )
 }
 
-async fn login_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+async fn login_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<NextQuery>,
+) -> Response {
+    let next = safe_next(q.next.as_deref());
     if let Some((_, s)) = current(&state, &headers).await {
-        return Redirect::to(if s.stage == "full" { "/" } else { "/login/code" }).into_response();
+        return if s.stage == "full" {
+            Redirect::to(&next).into_response()
+        } else {
+            Redirect::to(&code_url(&next)).into_response()
+        };
     }
-    html_response(StatusCode::OK, login_form(None, ""))
+    html_response(StatusCode::OK, login_form(None, "", &next))
+}
+
+/// Where to go after signing in: a path on this site only (starts with one `/`, no
+/// scheme, no `//` or `\\`, at most 2000 characters), else the home page. Stops the
+/// sign-in pages from being used to send people to other sites.
+#[must_use]
+pub fn safe_next(next: Option<&str>) -> String {
+    match next {
+        Some(n)
+            if n.starts_with('/')
+                && !n.starts_with("//")
+                && !n.contains('\\')
+                && n.len() <= 2000
+                && !n.chars().any(char::is_control) =>
+        {
+            n.to_owned()
+        }
+        _ => "/".to_owned(),
+    }
+}
+
+fn encode_next(next: &str) -> String {
+    next.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+/// The code step's address, carrying `next` only when it isn't the home page.
+fn code_url(next: &str) -> String {
+    if next == "/" { "/login/code".to_owned() } else { format!("/login/code?next={}", encode_next(next)) }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct NextQuery {
+    next: Option<String>,
 }
 
 /// The lockout key for a login: per login *and* client address, so failures from one
@@ -243,13 +297,19 @@ async fn login_submit(
     if let Some(wait) = locked(&state.limits, &login, origin.address.as_deref()) {
         audit(&state, &actor, "signin.password", Outcome::Denied, &origin, Some("locked out")).await;
         let msg = format!("Too many attempts; try again in {} minute(s).", minutes(wait));
-        return html_response(StatusCode::TOO_MANY_REQUESTS, login_form(Some(&msg), &login));
+        return html_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            login_form(Some(&msg), &login, &safe_next(form.next.as_deref())),
+        );
     }
     let _slot = state.hash_slots.acquire().await;
     match accounts::sign_in_password(&state.db, &login, form.password, &origin).await {
         Ok(pending) => {
             audit(&state, &actor, "signin.password", Outcome::Ok, &origin, None).await;
-            ([(header::SET_COOKIE, set_cookie(&state, &pending))], Redirect::to("/login/code"))
+            (
+                [(header::SET_COOKIE, set_cookie(&state, &pending))],
+                Redirect::to(&code_url(&safe_next(form.next.as_deref()))),
+            )
                 .into_response()
         }
         Err(AccountError::SignIn) => {
@@ -257,7 +317,7 @@ async fn login_submit(
             failed(&state.limits, &login, origin.address.as_deref());
             html_response(
                 StatusCode::UNAUTHORIZED,
-                login_form(Some("Wrong login, password or code."), &login),
+                login_form(Some("Wrong login, password or code."), &login, &safe_next(form.next.as_deref())),
             )
         }
         Err(e) => {
@@ -265,7 +325,11 @@ async fn login_submit(
             audit(&state, &actor, "signin.password", Outcome::Failed, &origin, Some(&e.to_string())).await;
             html_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                login_form(Some("Something went wrong; try again."), &login),
+                login_form(
+                    Some("Something went wrong; try again."),
+                    &login,
+                    &safe_next(form.next.as_deref()),
+                ),
             )
         }
     }
@@ -276,9 +340,11 @@ async fn login_submit(
 #[derive(Debug, Deserialize)]
 struct CodeForm {
     code: String,
+    #[serde(default)]
+    next: Option<String>,
 }
 
-fn code_form(error: Option<&str>) -> Markup {
+fn code_form(error: Option<&str>, next: &str) -> Markup {
     form_page(
         "Enter your code",
         error,
@@ -287,6 +353,7 @@ fn code_form(error: Option<&str>) -> Markup {
             form method="post" action="/login/code" {
                 label for="code" { "Code" }
                 input #code name="code" maxlength="20" autocomplete="one-time-code" required autofocus;
+                input type="hidden" name="next" value=(next);
                 button type="submit" { "Sign in" }
             }
             p.muted { "Lost your authenticator? Enter one of your recovery codes instead (xxxx-xxxx-xxxx)." }
@@ -295,10 +362,15 @@ fn code_form(error: Option<&str>) -> Markup {
     )
 }
 
-async fn code_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+async fn code_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<NextQuery>,
+) -> Response {
+    let next = safe_next(q.next.as_deref());
     match current(&state, &headers).await {
-        Some((_, s)) if s.stage == "full" => Redirect::to("/").into_response(),
-        Some(_) => html_response(StatusCode::OK, code_form(None)),
+        Some((_, s)) if s.stage == "full" => Redirect::to(&next).into_response(),
+        Some(_) => html_response(StatusCode::OK, code_form(None, &next)),
         None => Redirect::to("/login").into_response(),
     }
 }
@@ -317,7 +389,10 @@ async fn code_submit(
     if let Some(wait) = locked(&state.limits, &login, origin.address.as_deref()) {
         audit(&state, &login, "signin.code", Outcome::Denied, &origin, Some("locked out")).await;
         let msg = format!("Too many attempts; try again in {} minute(s).", minutes(wait));
-        return html_response(StatusCode::TOO_MANY_REQUESTS, code_form(Some(&msg)));
+        return html_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            code_form(Some(&msg), &safe_next(form.next.as_deref())),
+        );
     }
     // Six digits: an authenticator code. Anything else: a recovery code.
     let digits = form.code.trim().len() == 6 && form.code.trim().bytes().all(|b| b.is_ascii_digit());
@@ -329,11 +404,15 @@ async fn code_submit(
     if let Ok(full) = result {
         audit(&state, &login, action, Outcome::Ok, &origin, None).await;
         state.limits.lock().unwrap_or_else(PoisonError::into_inner).logins.success(&login);
-        ([(header::SET_COOKIE, set_cookie(&state, &full))], Redirect::to("/")).into_response()
+        ([(header::SET_COOKIE, set_cookie(&state, &full))], Redirect::to(&safe_next(form.next.as_deref())))
+            .into_response()
     } else {
         audit(&state, &login, action, Outcome::Denied, &origin, None).await;
         failed(&state.limits, &login, origin.address.as_deref());
-        html_response(StatusCode::UNAUTHORIZED, code_form(Some("Wrong login, password or code.")))
+        html_response(
+            StatusCode::UNAUTHORIZED,
+            code_form(Some("Wrong login, password or code."), &safe_next(form.next.as_deref())),
+        )
     }
 }
 
