@@ -3,6 +3,7 @@
 
 pub mod account_pages;
 pub mod accounts;
+pub mod authorize;
 pub mod clients;
 pub mod config;
 pub mod db;
