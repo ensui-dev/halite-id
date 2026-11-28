@@ -813,9 +813,21 @@ mod tests {
         (dir, pool)
     }
 
+    /// The current time, never in the last few seconds of a TOTP step, so a code for an
+    /// earlier step (offset -1) can't age out between computing and checking it.
+    fn settled_now() -> u64 {
+        loop {
+            let now = unix_now();
+            if now % totp::STEP < totp::STEP - 5 {
+                return now;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    }
+
     fn code_for(secret_b32: &str, offset_steps: i64) -> String {
         let secret = totp::base32_decode(secret_b32).unwrap();
-        let step = u64::try_from(i64::try_from(unix_now() / totp::STEP).unwrap() + offset_steps).unwrap();
+        let step = u64::try_from(i64::try_from(settled_now() / totp::STEP).unwrap() + offset_steps).unwrap();
         format!("{:06}", totp::code_at(&secret, step))
     }
 
@@ -859,7 +871,7 @@ mod tests {
     async fn every_sign_in_failure_looks_the_same() {
         let (_d, pool) = pool().await;
         // Steps are fixed once, so a 30-second boundary passing mid-test can't change them.
-        let base = unix_now() / totp::STEP;
+        let base = settled_now() / totp::STEP;
         let link = add_user(&pool, "mario-f", Role::Member).await.unwrap();
         let secret = totp::base32_encode(&totp::new_secret());
         complete_setup(
@@ -890,7 +902,9 @@ mod tests {
             sign_in_code(&pool, &pending, &code_at_step(&secret, base - 1), &o).await,
             Err(AccountError::SignIn)
         ));
-        let fresh = code_at_step(&secret, base);
+        // The step current now, not `base`: under load the hashing above can take longer
+        // than a step, and any current step is still newer than the one setup used.
+        let fresh = code_at_step(&secret, settled_now() / totp::STEP);
         sign_in_code(&pool, &pending, &fresh, &o).await.unwrap();
         let again = sign_in_password(&pool, "mario-f", "a long enough passphrase".into(), &o).await.unwrap();
         assert!(
