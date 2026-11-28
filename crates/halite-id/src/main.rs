@@ -13,6 +13,10 @@
 //! - `halite-id group add <name> [--description TEXT]`, `group remove <name>`, `group list`
 //! - `halite-id group join|leave <group> <login>`, `group members <group>`
 //! - `halite-id audit [--limit N]`: the latest audit events
+//! - `halite-id client add <id> --name NAME --redirect URI [--redirect URI…] [--public]
+//!   [--first-party]`: register an app; prints a confidential client's secret once
+//! - `halite-id client secret <id>` (a new secret), `client remove <id>`, `client list`
+//! - `halite-id keys rotate`: a new ID-token signing key (the old one stays published 48 h)
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -48,6 +52,30 @@ enum AdminAction {
     GroupLeave { group: String, login: String },
     GroupMembers(String),
     Audit(i64),
+    ClientAdd { id: String, name: String, redirects: Vec<String>, public: bool, first_party: bool },
+    ClientSecret(String),
+    ClientRemove(String),
+    ClientList,
+    KeysRotate,
+}
+
+/// `client add`'s options in any order.
+fn client_add(id: &str, mut rest: &[String]) -> Option<AdminAction> {
+    let (mut name, mut redirects, mut public, mut first_party) = (None, Vec::new(), false, false);
+    loop {
+        match rest {
+            [] => break,
+            [flag, v, more @ ..] if flag == "--name" => (name, rest) = (Some(v.clone()), more),
+            [flag, v, more @ ..] if flag == "--redirect" => {
+                redirects.push(v.clone());
+                rest = more;
+            }
+            [flag, more @ ..] if flag == "--public" => (public, rest) = (true, more),
+            [flag, more @ ..] if flag == "--first-party" => (first_party, rest) = (true, more),
+            _ => return None,
+        }
+    }
+    Some(AdminAction::ClientAdd { id: id.to_owned(), name: name?, redirects, public, first_party })
 }
 
 /// Splits trailing `--config PATH` off the arguments.
@@ -95,6 +123,11 @@ fn admin_action(args: &[String]) -> Option<AdminAction> {
             AdminAction::GroupLeave { group: s(group), login: s(login) }
         }
         [c, a, g] if c == "group" && a == "members" => AdminAction::GroupMembers(s(g)),
+        [c, a, id, rest @ ..] if c == "client" && a == "add" => return client_add(id, rest),
+        [c, a, id] if c == "client" && a == "secret" => AdminAction::ClientSecret(s(id)),
+        [c, a, id] if c == "client" && a == "remove" => AdminAction::ClientRemove(s(id)),
+        [c, a] if c == "client" && a == "list" => AdminAction::ClientList,
+        [c, a] if c == "keys" && a == "rotate" => AdminAction::KeysRotate,
         [c] if c == "audit" => AdminAction::Audit(50),
         [c, flag, n] if c == "audit" && flag == "--limit" => {
             AdminAction::Audit(n.parse().ok().filter(|n| (1..=10_000).contains(n))?)
@@ -137,7 +170,10 @@ fn usage() -> String {
          {0} user reset|disable <login> [--config PATH]\n       {0} user list [--config PATH]\n       \
          {0} group add <name> [--description TEXT] [--config PATH]\n       {0} group remove <name> [--config PATH]\n       \
          {0} group list [--config PATH]\n       {0} group join|leave <group> <login> [--config PATH]\n       \
-         {0} group members <group> [--config PATH]\n       {0} audit [--limit N] [--config PATH]\n(default config {1})",
+         {0} group members <group> [--config PATH]\n       {0} audit [--limit N] [--config PATH]\n       \
+         {0} client add <id> --name NAME --redirect URI [--redirect URI…] [--public] [--first-party] [--config PATH]\n       \
+         {0} client secret|remove <id> [--config PATH]\n       {0} client list [--config PATH]\n       \
+         {0} keys rotate [--config PATH]\n(default config {1})",
         ABOUT.name,
         config::DEFAULT_PATH
     )
@@ -324,6 +360,52 @@ async fn group_admin(pool: &sqlx::SqlitePool, action: AdminAction) -> Result<(),
     Ok(())
 }
 
+async fn client_admin(pool: &sqlx::SqlitePool, action: AdminAction) -> Result<(), String> {
+    use halite_id::clients::{self, Kind};
+    let e = |x: clients::ClientError| x.to_string();
+    match action {
+        AdminAction::ClientAdd { id, name, redirects, public, first_party } => {
+            let kind = if public { Kind::Public } else { Kind::Confidential };
+            let secret = clients::add(pool, &id, &name, kind, &redirects, first_party).await.map_err(e)?;
+            audit_cli(pool, "client.add", &id, Some(if public { "public" } else { "confidential" })).await;
+            println!("Client {id} registered.");
+            if let Some(s) = secret {
+                println!("Its client secret (shown once; give it to the app):\n\n  {s}\n");
+            }
+        }
+        AdminAction::ClientSecret(id) => {
+            let s = clients::new_secret(pool, &id).await.map_err(e)?;
+            audit_cli(pool, "client.secret", &id, None).await;
+            println!("New secret for {id} (the old one no longer works):\n\n  {s}\n");
+        }
+        AdminAction::ClientRemove(id) => {
+            if !clients::remove(pool, &id).await.map_err(e)? {
+                return Err(format!("no client {id}"));
+            }
+            audit_cli(pool, "client.remove", &id, None).await;
+            println!("Client {id} removed.");
+        }
+        AdminAction::ClientList => {
+            let all = clients::list(pool).await.map_err(e)?;
+            if all.is_empty() {
+                println!("No clients yet: add one with `halite-id client add <id> --name … --redirect …`.");
+            }
+            for c in all {
+                let kind = if c.kind == Kind::Public { "public" } else { "confidential" };
+                let party = if c.first_party { ", first-party" } else { "" };
+                println!(
+                    "{} ({}): {kind}{party}; redirects {}",
+                    c.client_id,
+                    c.name,
+                    c.redirect_uris.join(" ")
+                );
+            }
+        }
+        _ => unreachable!("only client actions reach client_admin"),
+    }
+    Ok(())
+}
+
 async fn run_admin(config: &Config, action: AdminAction) -> Result<(), String> {
     let pool = db::open(&config.data_dir).await.map_err(|e| e.to_string())?;
     let result = match action {
@@ -347,6 +429,20 @@ async fn run_admin(config: &Config, action: AdminAction) -> Result<(), String> {
                     x.outcome
                 );
             }
+            Ok(())
+        }
+        a @ (AdminAction::ClientAdd { .. }
+        | AdminAction::ClientSecret(_)
+        | AdminAction::ClientRemove(_)
+        | AdminAction::ClientList) => client_admin(&pool, a).await,
+        AdminAction::KeysRotate => {
+            let keys =
+                halite_id::secrets::Sealer::load_or_create(&config.data_dir).map_err(|e| e.to_string())?;
+            let kid = halite_id::keys::rotate(&pool, &keys).await.map_err(|e| e.to_string())?;
+            audit_cli(&pool, "keys.rotate", &kid, None).await;
+            println!(
+                "New signing key {kid}. The previous key stays published for 48 hours, then disappears."
+            );
             Ok(())
         }
         a => group_admin(&pool, a).await,
@@ -475,6 +571,38 @@ mod tests {
             }
         );
         assert_eq!(parse(&args(&["audit", "--limit", "0"])), Command::Usage);
+        assert_eq!(
+            parse(&args(&[
+                "client",
+                "add",
+                "forgejo",
+                "--name",
+                "Forgejo",
+                "--redirect",
+                "https://a/cb",
+                "--redirect",
+                "https://b/cb"
+            ])),
+            Command::Admin {
+                config: d(),
+                action: AdminAction::ClientAdd {
+                    id: "forgejo".into(),
+                    name: "Forgejo".into(),
+                    redirects: vec!["https://a/cb".into(), "https://b/cb".into()],
+                    public: false,
+                    first_party: false
+                }
+            }
+        );
+        assert_eq!(
+            parse(&args(&["client", "add", "x", "--redirect", "https://a/cb"])),
+            Command::Usage,
+            "name required"
+        );
+        assert_eq!(
+            parse(&args(&["keys", "rotate"])),
+            Command::Admin { config: d(), action: AdminAction::KeysRotate }
+        );
         assert_eq!(
             parse(&args(&["group", "add", "ops", "--description", "Operators"])),
             Command::Admin {
