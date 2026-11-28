@@ -505,3 +505,59 @@ async fn a_self_chosen_email_is_not_sent_as_verified() {
         "a self-chosen address isn't"
     );
 }
+
+// ---------- logout ----------
+
+async fn alive(s: &Site, cookie: &str) -> bool {
+    accounts::session(&s.pool, cookie.trim_start_matches("halite_id=")).await.unwrap().is_some()
+}
+
+#[tokio::test]
+async fn logout_with_a_valid_hint_signs_out_at_once() {
+    let s = site().await;
+    let (cookie, _) = signed_in(&s).await;
+    let code = app_code(&s, &cookie).await;
+    let (_, body) = token(&s, None, &format!("grant_type=authorization_code&client_id=app&code={code}&redirect_uri=dev.ensui.halite%3A%2Fcallback&code_verifier={VERIFIER}")).await;
+    let hint = body["id_token"].as_str().unwrap().to_owned();
+
+    // A tampered hint proves nothing: Halite ID asks instead.
+    // Change a character inside the signature (the last one may only carry padding bits).
+    let mut chars: Vec<char> = hint.chars().collect();
+    let i = chars.len() - 10;
+    chars[i] = if chars[i] == 'A' { 'B' } else { 'A' };
+    let tampered: String = chars.into_iter().collect();
+    let (status, loc, page) = get(&s, Some(&cookie), &format!("/logout?id_token_hint={tampered}")).await;
+    assert_eq!((status, loc), (StatusCode::OK, None));
+    assert!(page.contains("Sign out of Halite ID?") && alive(&s, &cookie).await);
+    let (_, _, page) = get(&s, Some(&cookie), "/logout").await;
+    assert!(page.contains("Sign out of Halite ID?"), "no hint: ask");
+
+    let (status, loc, _) =
+        get(&s, Some(&cookie), &format!("/logout?id_token_hint={hint}&client_id=forgejo")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "the hint names another app");
+    assert_eq!(loc, None);
+
+    let (status, loc, _) = get(&s, Some(&cookie), &format!("/logout?id_token_hint={hint}")).await;
+    assert_eq!((status, loc.as_deref()), (StatusCode::SEE_OTHER, Some("/login")));
+    assert!(!alive(&s, &cookie).await, "signed out of Halite ID");
+    let audited = halite_audit::recent(&s.pool, 10).await.unwrap();
+    assert!(audited.iter().any(|e| e.action == "signout" && e.detail.as_deref() == Some("by app")));
+}
+
+#[tokio::test]
+async fn logout_returns_only_to_the_apps_own_sites() {
+    let s = site().await;
+    let back = "https%3A%2F%2Fgit.example.net%2Fsigned-out";
+    let (status, loc, _) =
+        get(&s, None, &format!("/logout?client_id=forgejo&post_logout_redirect_uri={back}&state=s1")).await;
+    assert_eq!(
+        (status, loc.as_deref()),
+        (StatusCode::SEE_OTHER, Some("https://git.example.net/signed-out?state=s1")),
+        "on a registered site"
+    );
+    let (status, loc, page) =
+        get(&s, None, "/logout?client_id=forgejo&post_logout_redirect_uri=https%3A%2F%2Fevil.example%2F")
+            .await;
+    assert_eq!((status, loc), (StatusCode::OK, None), "elsewhere: no redirect");
+    assert!(page.contains("signed out of Halite ID"));
+}

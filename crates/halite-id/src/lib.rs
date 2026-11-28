@@ -11,6 +11,7 @@ pub mod group_pages;
 pub mod groups;
 pub mod jose;
 pub mod keys;
+pub mod logout;
 pub mod oidc;
 pub mod recovery;
 pub mod secrets;

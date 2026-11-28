@@ -21,6 +21,54 @@ pub fn b64url(bytes: &[u8]) -> String {
     out
 }
 
+/// Decodes base64url without padding; `None` for anything else.
+#[must_use]
+pub fn b64url_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut buf, mut bits) = (0u32, 0u32);
+    for c in s.bytes() {
+        let v = u32::try_from(B64URL.iter().position(|&x| x == c)?).ok()?;
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(u8::try_from((buf >> bits) & 0xff).ok()?);
+        }
+    }
+    // Canonical only: leftover bits must be zero, and a lone final symbol is invalid, so
+    // a token has exactly one spelling.
+    if bits >= 6 || buf & ((1 << bits) - 1) != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+/// The key ID in a compact JWS's header, if it has one.
+#[must_use]
+pub fn kid_of(jws: &str) -> Option<String> {
+    let header: Value = serde_json::from_slice(&b64url_decode(jws.split('.').next()?)?).ok()?;
+    header.get("kid")?.as_str().map(str::to_owned)
+}
+
+/// The claims of a compact ES256 JWS if its signature verifies with this public point
+/// (and its header says ES256); `None` otherwise. Expiry isn't checked here.
+#[must_use]
+pub fn verify_es256(jws: &str, point: &[u8]) -> Option<Value> {
+    let mut parts = jws.split('.');
+    let (h, p, s) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let header: Value = serde_json::from_slice(&b64url_decode(h)?).ok()?;
+    if header.get("alg")?.as_str()? != "ES256" {
+        return None;
+    }
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_FIXED, point)
+        .verify(format!("{h}.{p}").as_bytes(), &b64url_decode(s)?)
+        .ok()?;
+    serde_json::from_slice(&b64url_decode(p)?).ok()
+}
+
 /// A new P-256 key pair as PKCS#8.
 ///
 /// # Errors
@@ -102,6 +150,10 @@ mod tests {
         assert_eq!(b64url(b"foob"), "Zm9vYg");
         assert_eq!(b64url(&[0xfb, 0xff]), "-_8", "url-safe alphabet");
         assert_eq!(b64url_decode("Zm9vYg"), b"foob");
+        assert_eq!(super::b64url_decode("Zm9vYg").unwrap(), b"foob");
+        assert_eq!(super::b64url_decode("Zm9vYh"), None, "non-zero leftover bits");
+        assert_eq!(super::b64url_decode("Zm9vY"), None, "a lone final symbol");
+        assert_eq!(super::b64url_decode("Zm9v!g"), None);
     }
 
     #[test]

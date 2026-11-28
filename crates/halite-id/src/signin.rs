@@ -59,7 +59,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/login", axum::routing::get(login_page).post(login_submit))
         .route("/login/code", axum::routing::get(code_page).post(code_submit))
-        .route("/logout", axum::routing::post(logout))
+        .route("/logout", axum::routing::get(crate::logout::rp_logout).post(logout))
         .route("/setup/{token}", axum::routing::get(setup_page).post(setup_submit))
 }
 
@@ -72,6 +72,12 @@ pub const fn cookie_name(https: bool) -> &'static str {
 fn set_cookie(state: &AppState, value: &str) -> String {
     let secure = if state.https { "; Secure" } else { "" };
     format!("{}={value}; Path=/; HttpOnly; SameSite=Lax{secure}", cookie_name(state.https))
+}
+
+/// The `Set-Cookie` value that ends the session cookie.
+#[must_use]
+pub fn clear_cookie_header(state: &AppState) -> String {
+    clear_cookie(state)
 }
 
 fn clear_cookie(state: &AppState) -> String {

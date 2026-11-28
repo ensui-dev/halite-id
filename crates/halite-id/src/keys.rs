@@ -76,6 +76,18 @@ pub async fn rotate(pool: &SqlitePool, keys: &Sealer) -> Result<String, KeyError
     Ok(create(pool, keys).await?.0)
 }
 
+/// The public point of a key that is still published (active or recently retired).
+///
+/// # Errors
+/// The database error.
+pub async fn public_point(pool: &SqlitePool, kid: &str) -> Result<Option<Vec<u8>>, sqlx::Error> {
+    let row: Option<(Vec<u8>,)> = sqlx::query_as("SELECT public_key FROM signing_keys WHERE kid = ?")
+        .bind(kid)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.map(|(p,)| p))
+}
+
 /// The JWKS document: the active key and recently retired ones (older retired keys are
 /// deleted here).
 ///
