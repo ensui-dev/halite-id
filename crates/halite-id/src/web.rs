@@ -88,6 +88,7 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::signin::routes())
         .merge(crate::account_pages::routes())
         .merge(crate::group_pages::routes())
+        .merge(crate::access_pages::routes())
         .merge(crate::oidc::routes())
         .merge(crate::authorize::routes())
         .merge(crate::tokens::routes())
@@ -101,9 +102,19 @@ pub fn router(state: AppState) -> Router {
 async fn home(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match crate::signin::current(&state, &headers).await {
         Some((_, s)) if s.stage == "full" => {
+            let waiting = if s.user.role() >= crate::accounts::Role::Admin {
+                crate::access_pages::pending_count(&state).await
+            } else {
+                0
+            };
             let body = html! {
                 h1 { "Halite ID" }
                 p { "Signed in as " strong { (s.user.display_name) } " (" (s.user.login) ")." }
+                @if waiting > 0 {
+                    div.notice role="status" {
+                        a href="/access" { (waiting) (if waiting == 1 { " access request is" } else { " access requests are" }) " waiting for your decision." }
+                    }
+                }
             };
             html_response(StatusCode::OK, crate::ui::app_page("Halite ID", &s, crate::ui::Nav::Home, &body))
         }

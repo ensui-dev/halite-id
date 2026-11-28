@@ -17,6 +17,10 @@ pub enum Nav {
     Users,
     /// Groups (admins).
     Groups,
+    /// Apps and their roles (admins).
+    Apps,
+    /// Access requests (admins).
+    Access,
     /// Your own account (linked from your name).
     Account,
 }
@@ -28,6 +32,13 @@ pub fn app_page(title: &str, session: &Session, active: Nav, content: &Markup) -
     let admin_items = [
         NavItem { href: "/users", label: "Users", icon: icon::USERS, current: active == Nav::Users },
         NavItem { href: "/groups", label: "Groups", icon: icon::PROJECTS, current: active == Nav::Groups },
+        NavItem { href: "/apps", label: "Apps", icon: icon::SERVERS, current: active == Nav::Apps },
+        NavItem {
+            href: "/access",
+            label: "Access requests",
+            icon: icon::AUDIT,
+            current: active == Nav::Access,
+        },
     ];
     let admin: &[NavItem<'_>] = if session.user.role() >= Role::Admin { &admin_items } else { &[] };
     let shell = Shell {

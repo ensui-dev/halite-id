@@ -419,3 +419,90 @@ async fn admins_manage_groups_and_members() {
         assert!(audited.iter().any(|e| e.action == action && e.actor == "admin-one"), "{action}");
     }
 }
+
+#[tokio::test]
+async fn admins_manage_app_roles_and_decide_access_requests() {
+    use halite_id::access::{self, Decision};
+    let s = site().await;
+    let (admin, acsrf, _) = user_with_secret(&s, "ensui", Role::Admin).await;
+    let (member, mcsrf, _) = user_with_secret(&s, "mario-f", Role::Member).await;
+    halite_id::clients::add(
+        &s.pool,
+        "halite-cicd",
+        "Halite CI/CD",
+        halite_id::clients::Kind::Confidential,
+        &["https://ci.example.net/auth/callback".to_owned()],
+        true,
+    )
+    .await
+    .unwrap();
+    for g in ["cicd-admins", "cicd-deployers"] {
+        halite_id::groups::add(&s.pool, g, "").await.unwrap();
+    }
+
+    // Members can't see or change any of it.
+    assert_eq!(get(&s, &member, "/apps").await.0, StatusCode::FORBIDDEN);
+    assert_eq!(get(&s, &member, "/access").await.0, StatusCode::FORBIDDEN);
+    let (status, _) =
+        post(&s, &member, "/apps/halite-cicd/roles", &format!("_csrf={mcsrf}&role=x&approval=auto")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, page) = get(&s, &admin, "/apps").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("Open to every signed-in user"), "{page}");
+
+    // A role with two groups and admin approval, from the form (repeated group fields).
+    let form = format!("_csrf={acsrf}&role=admin&group=cicd-admins&group=cicd-deployers&approval=admin");
+    let (status, page) = post(&s, &admin, "/apps/halite-cicd/roles", &form).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(page.contains("Role <strong>admin</strong> saved."), "{page}");
+    assert!(
+        page.contains("cicd-admins, cicd-deployers") && page.contains("An admin approves each person"),
+        "{page}"
+    );
+    let (status, page) =
+        post(&s, &admin, "/apps/halite-cicd/roles", &format!("_csrf={acsrf}&role=Bad Name&approval=auto"))
+            .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(page.contains("role names are"), "{page}");
+    let (status, _) = post(&s, &admin, "/apps/halite-cicd/roles", "_csrf=wrong&role=x&approval=auto").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "the CSRF token is checked");
+
+    // A request appears on the home page and the queue; approving it lets the person in.
+    halite_id::groups::add_member(&s.pool, "cicd-admins", "mario-f").await.unwrap();
+    let mario = accounts::find(&s.pool, "mario-f").await.unwrap().id;
+    assert_eq!(
+        access::decide(&s.pool, mario, "halite-cicd").await.unwrap(),
+        Decision::Pending(vec!["admin".into()])
+    );
+    assert!(get(&s, &admin, "/").await.1.contains("1 access request is waiting for your decision."));
+    assert!(!get(&s, &member, "/").await.1.contains("access request"), "only admins see it");
+    let (_, queue) = get(&s, &admin, "/access").await;
+    assert!(queue.contains("<strong>mario-f</strong>") && queue.contains("Approve"), "{queue}");
+    let decide = |d: &str| format!("_csrf={acsrf}&login=mario-f&client=halite-cicd&role=admin&decision={d}");
+    let (status, page) = post(&s, &admin, "/access/decide", &decide("approve")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("No requests waiting.") && page.contains("Approved"), "{page}");
+    assert_eq!(
+        access::decide(&s.pool, mario, "halite-cicd").await.unwrap(),
+        Decision::Granted(vec!["admin".into()])
+    );
+    let (status, _) = post(&s, &admin, "/access/decide", &decide("maybe")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    post(&s, &admin, "/access/decide", &decide("deny")).await;
+    assert_eq!(
+        access::decide(&s.pool, mario, "halite-cicd").await.unwrap(),
+        Decision::Denied,
+        "a decision can be changed"
+    );
+
+    // Removing the role opens the app again.
+    let (status, _) =
+        post(&s, &admin, "/apps/halite-cicd/roles/admin/remove", &format!("_csrf={acsrf}")).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(access::decide(&s.pool, mario, "halite-cicd").await.unwrap(), Decision::Open);
+    let audited = halite_audit::recent(&s.pool, 30).await.unwrap();
+    for action in ["app.role.set", "access.approve", "access.deny", "app.role.remove"] {
+        assert!(audited.iter().any(|e| e.action == action && e.actor == "ensui"), "{action} audited");
+    }
+}

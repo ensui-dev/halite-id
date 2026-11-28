@@ -2,6 +2,7 @@
 //! users, groups, two-factor authentication and sessions.
 
 pub mod access;
+pub mod access_pages;
 pub mod account_pages;
 pub mod accounts;
 pub mod authorize;
