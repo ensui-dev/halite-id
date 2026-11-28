@@ -4,6 +4,7 @@
 pub mod account_pages;
 pub mod accounts;
 pub mod authorize;
+pub mod cbor;
 pub mod clients;
 pub mod config;
 pub mod db;
@@ -19,6 +20,7 @@ pub mod signin;
 pub mod tokens;
 pub mod ui;
 pub mod web;
+pub mod webauthn;
 
 pub use config::Config;
 pub use web::{AppState, router};
