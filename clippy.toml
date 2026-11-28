@@ -1,0 +1,2 @@
+# "OpenID" is a name, not an identifier needing backticks.
+doc-valid-idents = ["OpenID", ".."]

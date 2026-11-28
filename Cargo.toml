@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+members = ["crates/halite-id"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+repository = "https://github.com/ensui-dev/halite-id"
+publish = false
+
+[workspace.dependencies]
+halite-core = { git = "https://github.com/ensui-dev/halite-common", rev = "b54d1ab423b84d6fd083f2c77fcc1d9bee00217a" }
+halite-ui = { git = "https://github.com/ensui-dev/halite-common", rev = "b54d1ab423b84d6fd083f2c77fcc1d9bee00217a" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt", "net", "time", "macros", "signal", "sync"] }
+toml = "1.2.3"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "query", "form", "json"] }
+tower = { version = "0.5.3", features = ["util"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+maud = "0.27.0"
+http-body-util = "0.1"
+tempfile = "3.27.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
