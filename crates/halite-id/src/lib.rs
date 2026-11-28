@@ -15,6 +15,7 @@ pub mod oidc;
 pub mod recovery;
 pub mod secrets;
 pub mod signin;
+pub mod tokens;
 pub mod ui;
 pub mod web;
 

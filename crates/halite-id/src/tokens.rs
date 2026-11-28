@@ -1,0 +1,470 @@
+//! The token endpoint (`POST /token`) and the user info endpoint (`/userinfo`).
+//!
+//! - `authorization_code`: exchanges a one-time code (same client, same redirect URI,
+//!   PKCE verifier matching the S256 challenge) for an ID token (ES256, 10 minutes), an
+//!   opaque access token (10 minutes, for `/userinfo`) and a refresh token (30 days).
+//! - `refresh_token`: rotates the refresh token (the old one stops working) and issues
+//!   new tokens. Reusing a used refresh token, or a used code, revokes every token from
+//!   that sign-in (its family). Disabled users can't refresh.
+//! - Confidential clients authenticate with HTTP Basic or `client_secret` in the form;
+//!   public clients send only `client_id` and must have used PKCE.
+//! - Errors follow RFC 6749 §5.2 (`invalid_grant`, `invalid_client`, …); responses are
+//!   never cached.
+
+use axum::Form;
+use axum::Router;
+use axum::extract::State;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use halite_audit::{Event, Outcome};
+use halite_auth::token;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::SqlitePool;
+
+use crate::accounts::unix_now;
+use crate::clients::{self, Client, Kind};
+use crate::web::AppState;
+
+/// How long ID and access tokens are valid.
+pub const TOKEN_LIFETIME: i64 = 600;
+/// How long a refresh token is valid.
+pub const REFRESH_LIFETIME: i64 = 30 * 24 * 3600;
+
+/// The routes of this module.
+pub fn routes() -> Router<AppState> {
+    Router::new().route("/token", post(token_endpoint)).route("/userinfo", get(userinfo).post(userinfo))
+}
+
+fn now() -> i64 {
+    i64::try_from(unix_now()).unwrap_or(i64::MAX)
+}
+
+/// An RFC 6749 error response (boxed: it travels in `Err`, which clippy wants small).
+#[allow(clippy::unnecessary_box_returns)]
+fn oauth_error(status: StatusCode, error: &str, description: &str) -> Box<Response> {
+    let mut resp =
+        (status, axum::Json(json!({ "error": error, "error_description": description }))).into_response();
+    no_store(&mut resp);
+    if status == StatusCode::UNAUTHORIZED {
+        resp.headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic realm=\"halite-id\""));
+    }
+    Box::new(resp)
+}
+
+fn no_store(resp: &mut Response) {
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TokenForm {
+    #[serde(default)]
+    grant_type: String,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    redirect_uri: Option<String>,
+    #[serde(default)]
+    code_verifier: Option<String>,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    client_secret: Option<String>,
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                    .ok()
+                    .and_then(|h| u8::from_str_radix(h, 16).ok());
+                if let Some(b) = hex {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+                out.push(b'%');
+            }
+            b'+' => out.push(b' '),
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let s = s.trim_end_matches('=');
+    let mut out = Vec::new();
+    let mut buf = 0u32;
+    let mut bits = 0;
+    for c in s.bytes() {
+        let v = u32::try_from(T.iter().position(|&x| x == c)?).ok()?;
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(u8::try_from((buf >> bits) & 0xff).ok()?);
+        }
+    }
+    Some(out)
+}
+
+/// The client making the request, authenticated. Basic credentials are URL-encoded
+/// `client_id:client_secret` (RFC 6749 §2.3.1).
+async fn authenticate(
+    pool: &SqlitePool,
+    headers: &HeaderMap,
+    form: &TokenForm,
+) -> Result<Client, Box<Response>> {
+    let basic = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Basic "))
+        .and_then(|b| b64_decode(b.trim()))
+        .and_then(|raw| String::from_utf8(raw).ok())
+        .and_then(|pair| {
+            pair.split_once(':').map(|(id, secret)| (percent_decode(id), percent_decode(secret)))
+        });
+    let (id, secret) = match (basic, &form.client_id, &form.client_secret) {
+        (Some((id, secret)), _, _) => (id, Some(secret)),
+        (None, Some(id), secret) => (id.clone(), secret.clone()),
+        (None, None, _) => {
+            return Err(oauth_error(
+                StatusCode::UNAUTHORIZED,
+                "invalid_client",
+                "client authentication is required",
+            ));
+        }
+    };
+    let bad = || oauth_error(StatusCode::UNAUTHORIZED, "invalid_client", "unknown client or wrong secret");
+    let Ok(Some(client)) = clients::find(pool, &id).await else { return Err(bad()) };
+    if client.disabled {
+        return Err(bad());
+    }
+    match (client.kind, secret) {
+        (Kind::Confidential, Some(s)) if clients::authenticate(pool, &id, &s).await.unwrap_or(false) => {
+            Ok(client)
+        }
+        (Kind::Public, None) => Ok(client),
+        (Kind::Public, Some(s)) if s.is_empty() => Ok(client),
+        _ => Err(bad()),
+    }
+}
+
+/// `base64url(SHA-256(verifier))`, the S256 transform (RFC 7636 §4.2).
+#[must_use]
+pub fn s256(verifier: &str) -> String {
+    crate::jose::b64url(ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes()).as_ref())
+}
+
+/// The ID token's and userinfo's claims for a user and the granted scopes.
+async fn claims_for(pool: &SqlitePool, user_id: i64, scope: &str) -> Option<(Value, String)> {
+    let row: Option<(String, String, String, Option<i64>)> =
+        sqlx::query_as("SELECT login, display_name, email, disabled_at FROM users WHERE id = ?")
+            .bind(user_id)
+            .fetch_optional(pool)
+            .await
+            .ok()?;
+    let (login, name, email, disabled) = row?;
+    if disabled.is_some() {
+        return None;
+    }
+    let mut claims = json!({ "sub": user_id.to_string() });
+    let scopes: Vec<&str> = scope.split(' ').collect();
+    if scopes.contains(&"profile") {
+        claims["preferred_username"] = json!(login);
+        claims["name"] = json!(name);
+    }
+    if scopes.contains(&"email") {
+        claims["email"] = json!(email);
+        // Addresses are entered by an admin or the person themselves while signed in.
+        claims["email_verified"] = json!(true);
+    }
+    if scopes.contains(&"groups") {
+        claims["groups"] = json!(crate::groups::of_user(pool, user_id).await.ok()?);
+    }
+    Some((claims, login))
+}
+
+struct Grant {
+    family: String,
+    client_id: String,
+    user_id: i64,
+    scope: String,
+    auth_time: i64,
+    nonce: Option<String>,
+}
+
+async fn issue(state: &AppState, grant: &Grant) -> Result<Response, Box<Response>> {
+    let server_error = |what: &str| {
+        tracing::error!("token endpoint: {what}");
+        oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "try again")
+    };
+    let Some((mut claims, login)) = claims_for(&state.db, grant.user_id, &grant.scope).await else {
+        return Err(oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", "the account is disabled"));
+    };
+    let Some(keys) = &state.keys else { return Err(server_error("no signing keys")) };
+    let (kid, pkcs8) =
+        crate::keys::active(&state.db, keys).await.map_err(|e| server_error(&e.to_string()))?;
+    let now = now();
+    claims["iss"] = json!(state.public_url);
+    claims["aud"] = json!(grant.client_id);
+    claims["iat"] = json!(now);
+    claims["exp"] = json!(now + TOKEN_LIFETIME);
+    claims["auth_time"] = json!(grant.auth_time);
+    if let Some(n) = &grant.nonce {
+        claims["nonce"] = json!(n);
+    }
+    let id_token = crate::jose::sign_es256(&pkcs8, &kid, &claims).map_err(|e| server_error(&e))?;
+    let access = token::new_token("hat_");
+    let refresh = token::new_token("hrt_");
+    let mut tx = state.db.begin().await.map_err(|e| server_error(&e.to_string()))?;
+    sqlx::query("INSERT INTO access_tokens (token_hash, family, client_id, user_id, scope, expires_at) VALUES (?, ?, ?, ?, ?, ?)")
+        .bind(token::hash(&access))
+        .bind(&grant.family)
+        .bind(&grant.client_id)
+        .bind(grant.user_id)
+        .bind(&grant.scope)
+        .bind(now + TOKEN_LIFETIME)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| server_error(&e.to_string()))?;
+    sqlx::query(
+        "INSERT INTO refresh_tokens (token_hash, family, client_id, user_id, scope, auth_time, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(token::hash(&refresh))
+    .bind(&grant.family)
+    .bind(&grant.client_id)
+    .bind(grant.user_id)
+    .bind(&grant.scope)
+    .bind(grant.auth_time)
+    .bind(now)
+    .bind(now + REFRESH_LIFETIME)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| server_error(&e.to_string()))?;
+    tx.commit().await.map_err(|e| server_error(&e.to_string()))?;
+    halite_audit::record(
+        &state.db,
+        Event {
+            actor: &login,
+            action: "oidc.token",
+            target: Some(&grant.client_id),
+            outcome: Outcome::Ok,
+            address: None,
+            detail: None,
+        },
+    )
+    .await;
+    let mut resp = axum::Json(json!({
+        "access_token": access,
+        "token_type": "Bearer",
+        "expires_in": TOKEN_LIFETIME,
+        "refresh_token": refresh,
+        "id_token": id_token,
+        "scope": grant.scope,
+    }))
+    .into_response();
+    no_store(&mut resp);
+    Ok(resp)
+}
+
+/// Revokes every token of a family (a reused code or refresh token).
+async fn revoke_family(pool: &SqlitePool, family: &str) {
+    let now = now();
+    for sql in [
+        "UPDATE access_tokens SET revoked_at = coalesce(revoked_at, ?) WHERE family = ?",
+        "UPDATE refresh_tokens SET revoked_at = coalesce(revoked_at, ?) WHERE family = ?",
+    ] {
+        if let Err(e) = sqlx::query(sql).bind(now).bind(family).execute(pool).await {
+            tracing::error!("cannot revoke a token family: {e}");
+        }
+    }
+}
+
+type CodeRow = (String, i64, String, String, Option<String>, Option<String>, i64, i64, Option<i64>);
+
+async fn code_grant(state: &AppState, client: &Client, form: &TokenForm) -> Result<Grant, Box<Response>> {
+    let invalid = |d: &str| oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", d);
+    let Some(code) = form.code.as_deref() else {
+        return Err(oauth_error(StatusCode::BAD_REQUEST, "invalid_request", "code is required"));
+    };
+    let hash = token::hash(code);
+    let row: Option<CodeRow> = sqlx::query_as(
+        "SELECT client_id, user_id, redirect_uri, scope, nonce, code_challenge, auth_time, expires_at, used_at FROM auth_codes WHERE code_hash = ?",
+    )
+    .bind(&hash)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| invalid("unknown code"))?;
+    let Some((client_id, user_id, redirect_uri, scope, nonce, challenge, auth_time, expires_at, used_at)) =
+        row
+    else {
+        return Err(invalid("unknown code"));
+    };
+    if used_at.is_some() {
+        // A code used twice: someone may have intercepted it. Revoke what it produced.
+        revoke_family(&state.db, &hash).await;
+        return Err(invalid("the code was already used"));
+    }
+    if client_id != client.client_id {
+        return Err(invalid("the code was issued to another client"));
+    }
+    if expires_at <= now() {
+        return Err(invalid("the code expired"));
+    }
+    if form.redirect_uri.as_deref() != Some(redirect_uri.as_str()) {
+        return Err(invalid("redirect_uri doesn't match the authorization request"));
+    }
+    match (challenge, form.code_verifier.as_deref()) {
+        (Some(c), Some(v)) if (43..=128).contains(&v.len()) && s256(v) == c => {}
+        (Some(_), _) => return Err(invalid("code_verifier doesn't match the code_challenge")),
+        (None, _) if client.kind == Kind::Public => return Err(invalid("public clients must use PKCE")),
+        (None, _) => {}
+    }
+    let used = sqlx::query("UPDATE auth_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL")
+        .bind(now())
+        .bind(&hash)
+        .execute(&state.db)
+        .await
+        .map_err(|_| invalid("unknown code"))?;
+    if used.rows_affected() != 1 {
+        revoke_family(&state.db, &hash).await;
+        return Err(invalid("the code was already used"));
+    }
+    Ok(Grant { family: hash, client_id, user_id, scope, auth_time, nonce })
+}
+
+type RefreshRow = (String, String, i64, String, i64, i64, Option<i64>, Option<i64>);
+
+async fn refresh_grant(state: &AppState, client: &Client, form: &TokenForm) -> Result<Grant, Box<Response>> {
+    let invalid = |d: &str| oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", d);
+    let Some(refresh) = form.refresh_token.as_deref() else {
+        return Err(oauth_error(StatusCode::BAD_REQUEST, "invalid_request", "refresh_token is required"));
+    };
+    let hash = token::hash(refresh);
+    let row: Option<RefreshRow> = sqlx::query_as(
+        "SELECT family, client_id, user_id, scope, auth_time, expires_at, used_at, revoked_at FROM refresh_tokens WHERE token_hash = ?",
+    )
+    .bind(&hash)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| invalid("unknown refresh token"))?;
+    let Some((family, client_id, user_id, scope, auth_time, expires_at, used_at, revoked_at)) = row else {
+        return Err(invalid("unknown refresh token"));
+    };
+    if client_id != client.client_id {
+        return Err(invalid("the refresh token was issued to another client"));
+    }
+    if revoked_at.is_some() {
+        return Err(invalid("the refresh token was revoked"));
+    }
+    if used_at.is_some() {
+        // A rotated-out token came back: it may have been stolen. End this sign-in.
+        revoke_family(&state.db, &family).await;
+        return Err(invalid("the refresh token was already used; sign in again"));
+    }
+    if expires_at <= now() {
+        return Err(invalid("the refresh token expired"));
+    }
+    let used = sqlx::query("UPDATE refresh_tokens SET used_at = ? WHERE token_hash = ? AND used_at IS NULL")
+        .bind(now())
+        .bind(&hash)
+        .execute(&state.db)
+        .await
+        .map_err(|_| invalid("unknown refresh token"))?;
+    if used.rows_affected() != 1 {
+        revoke_family(&state.db, &family).await;
+        return Err(invalid("the refresh token was already used; sign in again"));
+    }
+    Ok(Grant { family, client_id, user_id, scope, auth_time, nonce: None })
+}
+
+async fn token_endpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<TokenForm>,
+) -> Response {
+    let client = match authenticate(&state.db, &headers, &form).await {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    let grant = match form.grant_type.as_str() {
+        "authorization_code" => code_grant(&state, &client, &form).await,
+        "refresh_token" => refresh_grant(&state, &client, &form).await,
+        _ => Err(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "unsupported_grant_type",
+            "use authorization_code or refresh_token",
+        )),
+    };
+    let result = match grant {
+        Ok(g) => issue(&state, &g).await,
+        Err(r) => Err(r),
+    };
+    result.unwrap_or_else(|r| *r)
+}
+
+/// `/userinfo`: the claims for a valid, unrevoked access token (Bearer).
+async fn userinfo(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let unauthorized = || {
+        let mut r =
+            (StatusCode::UNAUTHORIZED, axum::Json(json!({ "error": "invalid_token" }))).into_response();
+        r.headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer error=\"invalid_token\""));
+        no_store(&mut r);
+        r
+    };
+    let Some(bearer) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    else {
+        return unauthorized();
+    };
+    let row: Option<(i64, String)> = sqlx::query_as(
+        "SELECT user_id, scope FROM access_tokens WHERE token_hash = ? AND expires_at > ? AND revoked_at IS NULL",
+    )
+    .bind(token::hash(bearer.trim()))
+    .bind(now())
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
+    let Some((user_id, scope)) = row else { return unauthorized() };
+    let Some((claims, _)) = claims_for(&state.db, user_id, &scope).await else { return unauthorized() };
+    let mut resp = axum::Json(claims).into_response();
+    no_store(&mut resp);
+    resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn s256_matches_rfc7636() {
+        assert_eq!(
+            s256("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+    }
+
+    #[test]
+    fn basic_credentials_decode() {
+        assert_eq!(b64_decode("Zm9yZ2VqbzpzM2NyZXQ=").unwrap(), b"forgejo:s3cret");
+        assert_eq!(percent_decode("a%3Ab%2Bc+d"), "a:b+c d");
+        assert_eq!(percent_decode("100%"), "100%");
+    }
+}

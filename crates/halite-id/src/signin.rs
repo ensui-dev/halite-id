@@ -96,8 +96,12 @@ pub fn cookie_value(headers: &HeaderMap, https: bool) -> Option<String> {
 /// Rejects state-changing requests whose `Origin` isn't this site's own.
 pub async fn check_origin(State(state): State<AppState>, request: Request, next: Next) -> Response {
     // Webhooks come from other services (no Origin); they're authenticated by signature.
-    let webhook = request.uri().path().starts_with("/hooks/");
-    if !webhook && !halite_ui::web::same_origin(request.method(), request.headers(), &state.public_origin) {
+    // The token and userinfo endpoints are called by apps' servers (no browser Origin);
+    // they authenticate the client or the bearer token instead.
+    let server_to_server = matches!(request.uri().path(), "/token" | "/userinfo");
+    if !server_to_server
+        && !halite_ui::web::same_origin(request.method(), request.headers(), &state.public_origin)
+    {
         return (StatusCode::FORBIDDEN, "Forbidden: this request didn't come from this site.")
             .into_response();
     }

@@ -90,6 +90,7 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::group_pages::routes())
         .merge(crate::oidc::routes())
         .merge(crate::authorize::routes())
+        .merge(crate::tokens::routes())
         .fallback(not_found)
         .layer(axum::middleware::from_fn_with_state(state.clone(), crate::signin::check_origin))
         .with_state(state);

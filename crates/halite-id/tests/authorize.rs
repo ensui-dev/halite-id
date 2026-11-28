@@ -14,11 +14,13 @@ use tower::ServiceExt;
 
 const ISSUER: &str = "http://localhost:8081";
 const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"; // RFC 7636 appendix B
+const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const FORGEJO: &str = "https://git.example.net/user/oauth2/halite-id/callback";
 
 struct Site {
     app: axum::Router,
     pool: sqlx::SqlitePool,
+    forgejo_secret: String,
     _dir: tempfile::TempDir,
 }
 
@@ -28,9 +30,11 @@ async fn site() -> Site {
     let pool = db::open(&data).await.unwrap();
     let keys = Arc::new(halite_id::secrets::Sealer::load_or_create(&data).unwrap());
     let state = AppState::new(pool.clone(), About::new("halite-id", "0.1.0"), ISSUER, None).with_keys(keys);
-    clients::add(&pool, "forgejo", "Forgejo", Kind::Confidential, &[FORGEJO.to_owned()], false)
-        .await
-        .unwrap();
+    let forgejo_secret =
+        clients::add(&pool, "forgejo", "Forgejo", Kind::Confidential, &[FORGEJO.to_owned()], false)
+            .await
+            .unwrap()
+            .unwrap();
     clients::add(
         &pool,
         "cicd",
@@ -44,7 +48,7 @@ async fn site() -> Site {
     clients::add(&pool, "app", "Halite app", Kind::Public, &["dev.ensui.halite:/callback".to_owned()], true)
         .await
         .unwrap();
-    Site { app: router(state), pool, _dir: dir }
+    Site { app: router(state), pool, forgejo_secret, _dir: dir }
 }
 
 /// A signed-in member; returns (cookie, csrf).
@@ -235,4 +239,238 @@ async fn third_party_apps_ask_for_consent_once() {
     let audited = halite_audit::recent(&s.pool, 20).await.unwrap();
     assert!(audited.iter().any(|e| e.action == "oidc.consent" && e.outcome == "denied"));
     assert!(audited.iter().any(|e| e.action == "oidc.authorize" && e.target.as_deref() == Some("forgejo")));
+}
+
+// ---------- token endpoint and userinfo ----------
+
+use serde_json::Value;
+
+async fn token(s: &Site, basic: Option<(&str, &str)>, form: &str) -> (StatusCode, Value) {
+    let mut req = Request::post("/token").header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+    if let Some((id, secret)) = basic {
+        let raw = format!("{id}:{secret}");
+        req = req.header(header::AUTHORIZATION, format!("Basic {}", b64(raw.as_bytes())));
+    }
+    let resp = s.app.clone().oneshot(req.body(Body::from(form.to_owned())).unwrap()).await.unwrap();
+    let status = resp.status();
+    assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+    (status, serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap())
+}
+
+fn b64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in bytes.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            out.push(if i <= c.len() { char::from(T[((n >> (18 - 6 * i)) & 63) as usize]) } else { '=' });
+        }
+    }
+    out
+}
+
+fn b64url_decode(s: &str) -> Vec<u8> {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let (mut buf, mut bits, mut out) = (0u32, 0, Vec::new());
+    for c in s.bytes() {
+        buf = (buf << 6) | u32::try_from(T.iter().position(|&x| x == c).unwrap()).unwrap();
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(u8::try_from((buf >> bits) & 0xff).unwrap());
+        }
+    }
+    out
+}
+
+/// Checks an ID token's ES256 signature against the published JWKS; returns its claims.
+async fn verified_claims(s: &Site, jwt: &str) -> Value {
+    let (_, _, jwks) = get(s, None, "/jwks").await;
+    let jwks: Value = serde_json::from_str(&jwks).unwrap();
+    let parts: Vec<&str> = jwt.split('.').collect();
+    let header: Value = serde_json::from_slice(&b64url_decode(parts[0])).unwrap();
+    let key =
+        jwks["keys"].as_array().unwrap().iter().find(|k| k["kid"] == header["kid"]).expect("kid published");
+    let mut point = vec![4u8];
+    point.extend(b64url_decode(key["x"].as_str().unwrap()));
+    point.extend(b64url_decode(key["y"].as_str().unwrap()));
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_FIXED, &point)
+        .verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &b64url_decode(parts[2]))
+        .expect("ID token verifies with the published key");
+    serde_json::from_slice(&b64url_decode(parts[1])).unwrap()
+}
+
+async fn app_code(s: &Site, cookie: &str) -> String {
+    let (_, loc, _) = get(
+        s,
+        Some(cookie),
+        &auth(
+            "app",
+            "dev.ensui.halite:/callback",
+            &format!("&code_challenge={CHALLENGE}&code_challenge_method=S256"),
+        ),
+    )
+    .await;
+    query_of(&loc.unwrap(), "code").unwrap()
+}
+
+#[tokio::test]
+async fn codes_become_verified_id_tokens_and_userinfo_works() {
+    let s = site().await;
+    let (cookie, _) = signed_in(&s).await;
+    halite_id::groups::add(&s.pool, "deployers", "").await.unwrap();
+    halite_id::groups::add_member(&s.pool, "deployers", "mario-f").await.unwrap();
+    let code = app_code(&s, &cookie).await;
+    let form = format!(
+        "grant_type=authorization_code&client_id=app&code={code}&redirect_uri=dev.ensui.halite%3A%2Fcallback&code_verifier={VERIFIER}"
+    );
+    let (status, body) = token(&s, None, &form).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!((body["token_type"].as_str(), body["expires_in"].as_i64()), (Some("Bearer"), Some(600)));
+    let claims = verified_claims(&s, body["id_token"].as_str().unwrap()).await;
+    let mario = accounts::find(&s.pool, "mario-f").await.unwrap();
+    assert_eq!(claims["iss"], ISSUER);
+    assert_eq!(claims["aud"], "app");
+    assert_eq!(claims["sub"], mario.id.to_string());
+    assert_eq!(claims["nonce"], "n0nce");
+    assert_eq!(
+        (claims["preferred_username"].as_str(), claims["email"].as_str()),
+        (Some("mario-f"), Some("mario@example.net"))
+    );
+    assert_eq!(claims["groups"], serde_json::json!(["deployers"]));
+    assert_eq!(claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(), 600);
+
+    let resp = s
+        .app
+        .clone()
+        .oneshot(
+            Request::get("/userinfo")
+                .header(header::AUTHORIZATION, format!("Bearer {}", body["access_token"].as_str().unwrap()))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let info: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        (info["sub"].as_str(), info["name"].as_str()),
+        (Some(mario.id.to_string().as_str()), Some("Mario F"))
+    );
+    let bad = s
+        .app
+        .clone()
+        .oneshot(
+            Request::get("/userinfo")
+                .header(header::AUTHORIZATION, "Bearer hat_nope")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+
+    let (status, again) = token(&s, None, &form).await;
+    assert_eq!(
+        (status, again["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("invalid_grant")),
+        "codes work once"
+    );
+    let r = s
+        .app
+        .clone()
+        .oneshot(
+            Request::get("/userinfo")
+                .header(header::AUTHORIZATION, format!("Bearer {}", body["access_token"].as_str().unwrap()))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "reusing the code revoked what it produced");
+}
+
+#[tokio::test]
+async fn token_requests_are_checked() {
+    let s = site().await;
+    let (cookie, csrf) = signed_in(&s).await;
+    let code = app_code(&s, &cookie).await;
+    let base = format!(
+        "grant_type=authorization_code&client_id=app&code={code}&redirect_uri=dev.ensui.halite%3A%2Fcallback"
+    );
+    let (_, body) =
+        token(&s, None, &format!("{base}&code_verifier=wrong-wrong-wrong-wrong-wrong-wrong-wrong-wrong"))
+            .await;
+    assert_eq!(body["error"], "invalid_grant", "PKCE verifier must match");
+    let (_, body) =
+        token(&s, None, &base.replace("dev.ensui.halite%3A%2Fcallback", "dev.ensui.halite%3A%2Fother")).await;
+    assert_eq!(body["error"], "invalid_grant", "redirect_uri must match");
+    let (status, body) = token(&s, None, "grant_type=password&client_id=app").await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("unsupported_grant_type")));
+    let (status, body) = token(&s, None, "grant_type=authorization_code&code=x").await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("invalid_client")));
+    let (status, _) = token(&s, Some(("forgejo", "hcs_wrong")), "grant_type=authorization_code&code=x").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "wrong client secret");
+
+    // A confidential client with HTTP Basic, after consent.
+    let consent = Request::post("/authorize")
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, ISSUER)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(format!(
+            "_csrf={csrf}&decision=allow&response_type=code&client_id=forgejo&redirect_uri={}&scope=openid%20email&state=s",
+            FORGEJO.replace(':', "%3A").replace('/', "%2F")
+        )))
+        .unwrap();
+    let resp = s.app.clone().oneshot(consent).await.unwrap();
+    let code = query_of(resp.headers()[header::LOCATION].to_str().unwrap(), "code").unwrap();
+    let form = format!(
+        "grant_type=authorization_code&code={code}&redirect_uri={}",
+        FORGEJO.replace(':', "%3A").replace('/', "%2F")
+    );
+    let (status, body) = token(&s, Some(("forgejo", &s.forgejo_secret)), &form).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let claims = verified_claims(&s, body["id_token"].as_str().unwrap()).await;
+    assert!(
+        claims.get("email").is_some() && claims.get("groups").is_none(),
+        "only the granted scopes' claims"
+    );
+}
+
+#[tokio::test]
+async fn refresh_tokens_rotate_and_reuse_ends_the_sign_in() {
+    let s = site().await;
+    let (cookie, _) = signed_in(&s).await;
+    let code = app_code(&s, &cookie).await;
+    let (_, first) = token(&s, None, &format!("grant_type=authorization_code&client_id=app&code={code}&redirect_uri=dev.ensui.halite%3A%2Fcallback&code_verifier={VERIFIER}")).await;
+    let r1 = first["refresh_token"].as_str().unwrap().to_owned();
+    let (status, second) =
+        token(&s, None, &format!("grant_type=refresh_token&client_id=app&refresh_token={r1}")).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    let r2 = second["refresh_token"].as_str().unwrap().to_owned();
+    assert_ne!(r1, r2, "rotated");
+    assert!(verified_claims(&s, second["id_token"].as_str().unwrap()).await.get("nonce").is_none());
+
+    let (_, reused) =
+        token(&s, None, &format!("grant_type=refresh_token&client_id=app&refresh_token={r1}")).await;
+    assert_eq!(reused["error"], "invalid_grant");
+    let (_, after) =
+        token(&s, None, &format!("grant_type=refresh_token&client_id=app&refresh_token={r2}")).await;
+    assert_eq!(after["error"], "invalid_grant", "reusing an old token revoked the whole chain");
+
+    let code = app_code(&s, &cookie).await;
+    let (_, fresh) = token(&s, None, &format!("grant_type=authorization_code&client_id=app&code={code}&redirect_uri=dev.ensui.halite%3A%2Fcallback&code_verifier={VERIFIER}")).await;
+    accounts::disable(&s.pool, "mario-f").await.unwrap();
+    let (_, disabled_refresh) = token(
+        &s,
+        None,
+        &format!(
+            "grant_type=refresh_token&client_id=app&refresh_token={}",
+            fresh["refresh_token"].as_str().unwrap()
+        ),
+    )
+    .await;
+    assert_eq!(disabled_refresh["error"], "invalid_grant", "disabled users can't refresh");
 }
