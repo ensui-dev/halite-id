@@ -274,9 +274,10 @@ fn code_form(error: Option<&str>) -> Markup {
             p.muted { "Open your authenticator app and enter the 6-digit code for Halite ID." }
             form method="post" action="/login/code" {
                 label for="code" { "Code" }
-                input #code name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required autofocus;
+                input #code name="code" maxlength="20" autocomplete="one-time-code" required autofocus;
                 button type="submit" { "Sign in" }
             }
+            p.muted { "Lost your authenticator? Enter one of your recovery codes instead (xxxx-xxxx-xxxx)." }
             p { a href="/login" { "Start again" } }
         },
     )
@@ -306,14 +307,33 @@ async fn code_submit(
         let msg = format!("Too many attempts; try again in {} minute(s).", minutes(wait));
         return html_response(StatusCode::TOO_MANY_REQUESTS, code_form(Some(&msg)));
     }
-    if let Ok(full) = accounts::sign_in_code(&state.db, &pending, &form.code, &origin).await {
-        audit(&state, &login, "signin.code", Outcome::Ok, &origin, None).await;
+    // Six digits: an authenticator code. Anything else: a recovery code.
+    let digits = form.code.trim().len() == 6 && form.code.trim().bytes().all(|b| b.is_ascii_digit());
+    let (action, result) = if digits {
+        ("signin.code", accounts::sign_in_code(&state.db, &pending, &form.code, &origin).await)
+    } else {
+        ("signin.recovery", accounts::sign_in_recovery(&state.db, &pending, &form.code, &origin).await)
+    };
+    if let Ok(full) = result {
+        audit(&state, &login, action, Outcome::Ok, &origin, None).await;
         state.limits.lock().unwrap_or_else(PoisonError::into_inner).logins.success(&login);
         ([(header::SET_COOKIE, set_cookie(&state, &full))], Redirect::to("/")).into_response()
     } else {
-        audit(&state, &login, "signin.code", Outcome::Denied, &origin, None).await;
+        audit(&state, &login, action, Outcome::Denied, &origin, None).await;
         failed(&state.limits, &login, origin.address.as_deref());
         html_response(StatusCode::UNAUTHORIZED, code_form(Some("Wrong login, password or code.")))
+    }
+}
+
+/// The first recovery codes, shown once after setup.
+fn recovery_codes_block(codes: &[String]) -> Markup {
+    html! {
+        p { "Your account is set up." }
+        @if !codes.is_empty() {
+            p { strong { "Save these recovery codes now" } ": each signs you in once if you lose your authenticator. They aren't shown again." }
+            ul.codes { @for c in codes { li { code { (c) } } } }
+        }
+        p { a href="/login" { "Sign in" } }
     }
 }
 
@@ -441,16 +461,10 @@ async fn setup_submit(
     }
     let _slot = state.hash_slots.acquire().await;
     match accounts::complete_setup(&state.db, &link, form.password, &form.secret, &form.code).await {
-        Ok(_) => {
+        Ok(user) => {
             audit(&state, &user.login, "account.setup", Outcome::Ok, &origin, None).await;
-            html_response(
-                StatusCode::OK,
-                form_page(
-                    "Account ready",
-                    None,
-                    &html! { p { "Your account is set up. " a href="/login" { "Sign in" } "." } },
-                ),
-            )
+            let codes = crate::recovery::new_set(&state.db, user.id).await.unwrap_or_default();
+            html_response(StatusCode::OK, form_page("Account ready", None, &recovery_codes_block(&codes)))
         }
         Err(e @ (AccountError::Password(_) | AccountError::BadCode)) => html_response(
             StatusCode::BAD_REQUEST,

@@ -510,6 +510,33 @@ pub async fn sign_in_code(
     Ok(new_session(pool, user_id, "full", origin).await?)
 }
 
+/// The second step with a recovery code instead of an authenticator code: uses the code
+/// up and turns the `password` session into a `full` one under a new token.
+///
+/// # Errors
+/// [`AccountError::SignIn`] for any failure (expired step, unknown or used code).
+pub async fn sign_in_recovery(
+    pool: &SqlitePool,
+    pending: &str,
+    code: &str,
+    origin: &Origin,
+) -> Result<String, AccountError> {
+    let row: Option<(i64,)> = sqlx::query_as(
+        "SELECT u.id FROM sessions s JOIN users u ON u.id = s.user_id \
+         WHERE s.token_hash = ? AND s.stage = 'password' AND s.expires_at > ? AND u.disabled_at IS NULL",
+    )
+    .bind(token::hash(pending))
+    .bind(now())
+    .fetch_optional(pool)
+    .await?;
+    let Some((user_id,)) = row else { return Err(AccountError::SignIn) };
+    if !crate::recovery::use_code(pool, user_id, code).await? {
+        return Err(AccountError::SignIn);
+    }
+    sqlx::query("DELETE FROM sessions WHERE token_hash = ?").bind(token::hash(pending)).execute(pool).await?;
+    Ok(new_session(pool, user_id, "full", origin).await?)
+}
+
 /// The session for a cookie value, if it's valid (not expired, idle or of a disabled
 /// user). Refreshes its last use at most once a minute.
 ///

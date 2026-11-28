@@ -399,3 +399,50 @@ async fn failures_from_one_address_do_not_lock_the_owner_out_elsewhere() {
         "the owner elsewhere is not"
     );
 }
+
+#[tokio::test]
+async fn recovery_codes_sign_in_once_each() {
+    let mut b = Browser::new().await;
+    let link = add_user(&b.pool, "mario-f", Role::Member).await.unwrap();
+    let page = b.get(&format!("/setup/{link}")).await;
+    let secret = value_after(&page.body, r#"name="secret" value=""#);
+    let done = b
+        .post(
+            &format!("/setup/{link}"),
+            &[
+                ("password", "a long enough passphrase"),
+                ("confirm", "a long enough passphrase"),
+                ("secret", &secret),
+                ("code", &code(&secret, -1)),
+            ],
+        )
+        .await;
+    assert_eq!(done.status, StatusCode::OK);
+    assert!(done.body.contains("Save these recovery codes now"), "{}", done.body);
+    let codes: Vec<String> = done
+        .body
+        .split("<li><code>")
+        .skip(1)
+        .map(|s| s.split("</code>").next().unwrap().to_owned())
+        .collect();
+    assert_eq!(codes.len(), 10);
+
+    let password = [("login", "mario-f"), ("password", "a long enough passphrase")];
+    b.post("/login", &password).await;
+    let typed = codes[3].to_uppercase().replace('-', " ");
+    let ok = b.post("/login/code", &[("code", &typed)]).await;
+    assert_eq!(ok.location.as_deref(), Some("/"), "a recovery code works, typed loosely");
+    assert!(b.get("/").await.body.contains("Signed in as"));
+
+    b.cookie = None;
+    b.post("/login", &password).await;
+    let reused = b.post("/login/code", &[("code", &codes[3])]).await;
+    assert_eq!(reused.status, StatusCode::UNAUTHORIZED, "each code works once");
+    let other = b.post("/login/code", &[("code", &codes[4])]).await;
+    assert_eq!(other.location.as_deref(), Some("/"));
+    let mario = accounts::find(&b.pool, "mario-f").await.unwrap();
+    assert_eq!(halite_id::recovery::remaining(&b.pool, mario.id).await.unwrap(), 8);
+    let events = halite_audit::recent(&b.pool, 20).await.unwrap();
+    assert!(events.iter().any(|e| e.action == "signin.recovery" && e.outcome == "ok"));
+    assert!(events.iter().any(|e| e.action == "signin.recovery" && e.outcome == "denied"));
+}
