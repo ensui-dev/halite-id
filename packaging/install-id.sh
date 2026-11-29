@@ -84,6 +84,13 @@ if grep -q 'halite-id.example.net' "$config"; then
   exit 0
 fi
 
+# The first admin before the service starts: both would otherwise create the database and
+# apply its migrations at the same moment, and SQLite migrations aren't locked between
+# processes. (`user add` creates the database; the service then finds it up to date.)
+if [ -n "$admin" ]; then
+  as_service user add "$admin" --email "$email" --name "$name" --admin --config "$config"
+fi
+
 if [ -d /run/systemd/system ]; then
   systemctl daemon-reload
   systemctl enable halite-id >/dev/null 2>&1
@@ -94,10 +101,6 @@ if [ -d /run/systemd/system ]; then
   fi
 else
   say "systemd isn't running here: not enabling or starting the service"
-fi
-# The first admin last: the database exists once the service has started (or this creates it).
-if [ -n "$admin" ]; then
-  as_service user add "$admin" --email "$email" --name "$name" --admin --config "$config"
 fi
 say ""
 say "Admin commands run as the service user, e.g.:"
