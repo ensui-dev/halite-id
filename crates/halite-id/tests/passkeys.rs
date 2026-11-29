@@ -181,6 +181,15 @@ async fn full(s: &Site) -> (String, String) {
     (format!("halite_id={full}"), csrf)
 }
 
+/// The reauthentication a passkey registration starts with: the password and a fresh code.
+async fn reauth(s: &Site) -> Value {
+    sqlx::query("UPDATE users SET totp_last_step = NULL").execute(&s.pool).await.unwrap();
+    let step =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() / totp::STEP;
+    let code = format!("{:06}", totp::code_at(&totp::base32_decode(&s.secret).unwrap(), step));
+    json!({ "current": "a long enough passphrase", "code": code })
+}
+
 async fn post_json(
     s: &Site,
     cookie: &str,
@@ -223,7 +232,16 @@ async fn register_a_passkey_then_sign_in_with_it() {
     assert!(page(&s, &cookie, "/account").await.contains("No passkeys yet."));
     let (status, _, _) = post_json(&s, &cookie, "wrong", "/account/passkeys/options", &json!({})).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "the CSRF header is required");
-    let (status, opts, _) = post_json(&s, &cookie, &csrf, "/account/passkeys/options", &json!({})).await;
+    let (status, refused, _) = post_json(&s, &cookie, &csrf, "/account/passkeys/options", &json!({})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "adding a passkey needs the password and a code: {refused}");
+    let wrong = json!({ "current": "not the password at all", "code": "000000" });
+    let (status, _, _) = post_json(&s, &cookie, &csrf, "/account/passkeys/options", &wrong).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let challenges: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM webauthn_challenges").fetch_one(&s.pool).await.unwrap();
+    assert_eq!(challenges.0, 0, "no challenge without reauthentication");
+    let (status, opts, _) =
+        post_json(&s, &cookie, &csrf, "/account/passkeys/options", &reauth(&s).await).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         (opts["rp"]["id"].as_str(), opts["authenticatorSelection"]["userVerification"].as_str()),
@@ -289,7 +307,7 @@ async fn a_passkey_can_be_removed() {
     let s = site().await;
     let device = Device::new();
     let (cookie, csrf) = full(&s).await;
-    let (_, opts, _) = post_json(&s, &cookie, &csrf, "/account/passkeys/options", &json!({})).await;
+    let (_, opts, _) = post_json(&s, &cookie, &csrf, "/account/passkeys/options", &reauth(&s).await).await;
     post_json(&s, &cookie, &csrf, "/account/passkeys", &device.register(opts["challenge"].as_str().unwrap()))
         .await;
     let mario = accounts::find(&s.pool, "mario-f").await.unwrap();

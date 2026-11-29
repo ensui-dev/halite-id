@@ -66,6 +66,39 @@ fn csrf_refused(session: &Session, csrf: &str, headers: &HeaderMap) -> Option<Re
 
 // ---------- your account ----------
 
+/// The passkeys card: the list, and adding one (which needs the password and a code).
+fn passkeys_card(session: &Session, passkeys: &[crate::passkeys::PasskeyRow], now: i64) -> Markup {
+    ui::card(
+        "Passkeys and security keys",
+        &html! {
+            p { "Sign in with your fingerprint, face, device PIN or a security key instead of a code." }
+            @if passkeys.is_empty() { (ui::empty("No passkeys yet.")) } @else {
+                (ui::table(&["Name", "Added", "Last used", ""], &passkeys.iter().map(|k| vec![
+                    html! { (k.name) },
+                    ui::ago(Some(k.created_at), now),
+                    ui::ago(k.last_used_at, now),
+                    html! {
+                        form method="post" action=(format!("/account/passkeys/{}/remove", k.id)) hx-confirm=(format!("Remove the passkey {}?", k.name)) {
+                            input type="hidden" name="_csrf" value=(session.csrf);
+                            button.link.danger type="submit" { "Remove" }
+                        }
+                    },
+                ]).collect::<Vec<_>>()))
+            }
+            label for="passkey-name" { "Name for a new one" }
+            input #passkey-name maxlength="60" placeholder="Laptop, phone, YubiKey…";
+            label for="passkey-current" { "Current password" }
+            input #passkey-current type="password" autocomplete="current-password";
+            label for="passkey-code" { "Code from your authenticator" }
+            input #passkey-code inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code";
+            button type="button" data-passkey="register" data-csrf=(session.csrf) data-name-field="passkey-name"
+                data-current-field="passkey-current" data-code-field="passkey-code" { "Add a passkey" }
+            p.muted data-passkey-status aria-live="polite" {}
+            script src=(crate::passkeys::SCRIPT_PATH.as_str()) defer {}
+        },
+    )
+}
+
 async fn account_body(
     state: &AppState,
     session: &Session,
@@ -113,27 +146,7 @@ async fn account_body(
             p { "Moving to a new phone or app? Pair the new one; the old one stops working." }
             p { a href="/account/totp" { "Pair a new authenticator" } }
         }))
-        (ui::card("Passkeys and security keys", &html! {
-            p { "Sign in with your fingerprint, face, device PIN or a security key instead of a code." }
-            @if passkeys.is_empty() { (ui::empty("No passkeys yet.")) } @else {
-                (ui::table(&["Name", "Added", "Last used", ""], &passkeys.iter().map(|k| vec![
-                    html! { (k.name) },
-                    ui::ago(Some(k.created_at), now),
-                    ui::ago(k.last_used_at, now),
-                    html! {
-                        form method="post" action=(format!("/account/passkeys/{}/remove", k.id)) hx-confirm=(format!("Remove the passkey {}?", k.name)) {
-                            input type="hidden" name="_csrf" value=(session.csrf);
-                            button.link.danger type="submit" { "Remove" }
-                        }
-                    },
-                ]).collect::<Vec<_>>()))
-            }
-            label for="passkey-name" { "Name for a new one" }
-            input #passkey-name maxlength="60" placeholder="Laptop, phone, YubiKey…";
-            button type="button" data-passkey="register" data-csrf=(session.csrf) data-name-field="passkey-name" { "Add a passkey" }
-            p.muted data-passkey-status aria-live="polite" {}
-            script src=(crate::passkeys::SCRIPT_PATH.as_str()) defer {}
-        }))
+        (passkeys_card(session, &passkeys, now))
         (ui::card("Recovery codes", &html! {
             p { "You have " strong { (recovery_left) } " unused recovery code(s). Each signs you in once if you lose your authenticator." }
             form method="post" action="/account/recovery" {
