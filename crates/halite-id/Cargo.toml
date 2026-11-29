@@ -9,10 +9,14 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+halite-audit.workspace = true
+halite-auth.workspace = true
 halite-core.workspace = true
 halite-ui.workspace = true
 axum.workspace = true
 maud.workspace = true
+ring.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true

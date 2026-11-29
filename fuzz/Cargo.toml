@@ -1,0 +1,45 @@
+[package]
+name = "halite-id-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+halite-id = { path = "../crates/halite-id" }
+
+# Kept out of the main workspace: fuzzing needs a nightly compiler.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "cbor"
+path = "fuzz_targets/cbor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "webauthn_registration"
+path = "fuzz_targets/webauthn_registration.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "webauthn_assertion"
+path = "fuzz_targets/webauthn_assertion.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jose"
+path = "fuzz_targets/jose.rs"
+test = false
+doc = false
+bench = false

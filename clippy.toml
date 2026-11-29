@@ -1,2 +1,2 @@
-# "OpenID" is a name, not an identifier needing backticks.
-doc-valid-idents = ["OpenID", ".."]
+# Names, not identifiers needing backticks.
+doc-valid-idents = ["OpenID", "EdDSA", "WebAuthn", ".."]
