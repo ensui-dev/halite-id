@@ -1,0 +1,57 @@
+# halite-id: Halite ID, the suite's single sign-on (sign-in pages and OpenID Connect).
+# Installed by packaging/install-id.sh. Its data (database, secret.key) lives in /var/lib/halite-id.
+[Unit]
+Description=Halite ID single sign-on
+Documentation=https://github.com/ensui-dev/docs-halite/blob/main/id/README.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=halite-id
+Group=halite-id
+ExecStartPre=/usr/local/bin/halite-id check --config /etc/halite-id/config.toml
+ExecStart=/usr/local/bin/halite-id serve --config /etc/halite-id/config.toml
+Restart=always
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=30s
+StateDirectory=halite-id
+StateDirectoryMode=0700
+UMask=0077
+Environment=HALITE_LOG=info
+# Large allocations (Argon2's 19 MiB per password check) go back to the system when freed,
+# instead of staying in glibc's heap: ~8 MB instead of ~28 MB after sign-ins.
+Environment=MALLOC_MMAP_THRESHOLD_=1048576
+
+# Sandboxing: Halite ID only writes its state directory and makes no outgoing connections.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# Reached only through the tunnel on loopback, and it connects nowhere: no other traffic.
+# (If web.listen is ever a public address, remove these two lines.)
+IPAddressAllow=localhost
+IPAddressDeny=any
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+CapabilityBoundingSet=
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

@@ -6,6 +6,7 @@ pub mod access_pages;
 pub mod account_pages;
 pub mod accounts;
 pub mod authorize;
+pub mod backup;
 pub mod cbor;
 pub mod clients;
 pub mod config;
