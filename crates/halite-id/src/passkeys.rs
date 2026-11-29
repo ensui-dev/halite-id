@@ -175,11 +175,45 @@ async fn json_session(state: &AppState, headers: &HeaderMap) -> Result<(String, 
     Ok((cookie, session))
 }
 
-async fn register_options(State(state): State<AppState>, headers: HeaderMap) -> Response {
+#[derive(Deserialize)]
+struct ReauthBody {
+    #[serde(default)]
+    current: String,
+    #[serde(default)]
+    code: String,
+}
+
+/// Starting to add a passkey needs the current password and an authenticator code, like
+/// changing the password or the recovery codes: a stolen session alone can't add one.
+async fn register_options(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Client(origin): Client,
+    Json(body): Json<ReauthBody>,
+) -> Response {
     let (cookie, session) = match json_session(&state, &headers).await {
         Ok(s) => s,
         Err(r) => return *r,
     };
+    let checked = {
+        let _slot = state.hash_slots.acquire().await;
+        crate::accounts::reauthenticate(&state.db, session.user.id, body.current, &body.code).await
+    };
+    if checked.is_err() {
+        halite_audit::record(
+            &state.db,
+            Event {
+                actor: &session.user.login,
+                action: "passkey.add",
+                target: None,
+                outcome: Outcome::Denied,
+                address: origin.address.as_deref(),
+                detail: Some("wrong password or code"),
+            },
+        )
+        .await;
+        return json_error(StatusCode::FORBIDDEN, "The password or code is wrong.");
+    }
     let existing = credential_ids(&state.db, session.user.id).await.unwrap_or_default();
     if i64::try_from(existing.len()).unwrap_or(i64::MAX) >= MAX_PER_USER {
         return json_error(

@@ -32,7 +32,11 @@
   async function register(button) {
     const csrf = button.dataset.csrf;
     const nameField = document.getElementById(button.dataset.nameField || "");
-    const opts = await post("/account/passkeys/options", csrf);
+    const field = (id) => (document.getElementById(id) || {}).value || "";
+    const opts = await post("/account/passkeys/options", csrf, {
+      current: field(button.dataset.currentField),
+      code: field(button.dataset.codeField),
+    });
     const publicKey = {
       challenge: fromB64url(opts.challenge),
       rp: opts.rp,
