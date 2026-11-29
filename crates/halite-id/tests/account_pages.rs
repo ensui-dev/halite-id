@@ -292,29 +292,8 @@ async fn admins_manage_users_but_never_lock_everyone_out() {
         assert_eq!(status, StatusCode::CONFLICT, "{uri}");
         assert!(body.contains("Your account"), "{uri}");
     }
-    // A second admin can't demote or disable the last enabled admin.
-    let (admin2, csrf2, _) = user_with_secret(&s, "admin-two", Role::Admin).await;
-    let (status, _) = post(&s, &admin2, "/users/admin-one/disable", &format!("_csrf={csrf2}")).await;
-    assert_eq!(status, StatusCode::SEE_OTHER, "two admins: one may be disabled");
-    let (status, body) =
-        post(&s, &admin, "/users/admin-two/role", &format!("_csrf={csrf}&role=member")).await;
-    assert_eq!(status, StatusCode::SEE_OTHER, "admin-one was signed out when disabled: {body}");
-    assert_eq!(
-        accounts::find(&s.pool, "admin-two").await.unwrap().role(),
-        Role::Admin,
-        "and so can't change anything"
-    );
-    let (status, body) = post(&s, &admin2, "/users/admin-one/reset", &format!("_csrf={csrf2}")).await;
-    assert_eq!(status, StatusCode::OK, "reset re-enables with a setup link");
-    assert!(body.contains("/setup/hs1_"));
-    let (status, body) = post(&s, &admin2, "/users/viewer-one/disable", &format!("_csrf={csrf2}")).await;
-    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
-    assert!(
-        accounts::session(&s.pool, viewer.trim_start_matches("halite_id=")).await.unwrap().is_none(),
-        "disabled users are signed out"
-    );
     let audited = halite_audit::recent(&s.pool, 30).await.unwrap();
-    for action in ["user.add", "user.role", "user.disable", "user.reset"] {
+    for action in ["user.add", "user.role"] {
         assert!(audited.iter().any(|e| e.action == action), "{action} audited");
     }
 }
@@ -504,5 +483,80 @@ async fn admins_manage_app_roles_and_decide_access_requests() {
     let audited = halite_audit::recent(&s.pool, 30).await.unwrap();
     for action in ["app.role.set", "access.approve", "access.deny", "app.role.remove"] {
         assert!(audited.iter().any(|e| e.action == action && e.actor == "ensui"), "{action} audited");
+    }
+}
+
+#[tokio::test]
+async fn only_the_owner_manages_admins_and_can_hand_over() {
+    let s = site().await;
+    let (admin, csrf, _) = user_with_secret(&s, "admin-one", Role::Admin).await;
+    let (viewer, _, _) = user_with_secret(&s, "viewer-one", Role::Member).await;
+    accounts::set_role(&s.pool, "viewer-one", Role::Admin).await.unwrap();
+    add_user(&s.pool, "new-person", Role::Member).await;
+    // admin-one, the first admin, is the owner. Another admin manages members only.
+    assert!(accounts::find(&s.pool, "admin-one").await.unwrap().owner);
+    let (admin2, csrf2, _) = user_with_secret(&s, "admin-two", Role::Admin).await;
+    assert!(!accounts::find(&s.pool, "admin-two").await.unwrap().owner, "only one owner");
+    for (uri, form) in [
+        ("/users/admin-one/disable", String::new()),
+        ("/users/admin-one/reset", String::new()),
+        ("/users/viewer-one/role", "&role=member".to_owned()),
+        ("/users/viewer-one/reset", String::new()),
+        ("/users/viewer-one/disable", String::new()),
+        ("/users/new-person/role", "&role=admin".to_owned()),
+    ] {
+        let (status, body) = post(&s, &admin2, uri, &format!("_csrf={csrf2}{form}")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{uri}: {body}");
+        assert!(body.contains("Only the owner"), "{uri}");
+    }
+    assert_eq!(accounts::find(&s.pool, "viewer-one").await.unwrap().role(), Role::Admin, "unchanged");
+    let (status, _) = post(
+        &s,
+        &admin2,
+        "/users",
+        &format!("_csrf={csrf2}&login=another&name=A&email=another%40example.net&role=admin"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "only the owner adds admins");
+    let (status, page) = get(&s, &admin2, "/users").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("Only the owner changes admins") && page.contains("admin · owner"), "{page}");
+    let (status, _) = post(&s, &admin2, "/users/new-person/disable", &format!("_csrf={csrf2}")).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "admins still manage members");
+
+    // The owner changes admins and can hand ownership over.
+    let (status, _) = post(&s, &admin, "/users/viewer-one/role", &format!("_csrf={csrf}&role=member")).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(accounts::find(&s.pool, "viewer-one").await.unwrap().role(), Role::Member);
+    let (status, _) = post(&s, &admin2, "/users/admin-two/owner", &format!("_csrf={csrf2}")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "only the owner hands ownership over");
+    let (status, _) = post(&s, &admin, "/users/admin-two/owner", &format!("_csrf={csrf}")).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let (one, two) = (
+        accounts::find(&s.pool, "admin-one").await.unwrap(),
+        accounts::find(&s.pool, "admin-two").await.unwrap(),
+    );
+    assert_eq!(
+        (one.owner, two.owner, one.role()),
+        (false, true, Role::Admin),
+        "the old owner stays an admin"
+    );
+    let (status, body) =
+        post(&s, &admin, "/users/admin-two/role", &format!("_csrf={csrf}&role=member")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "no longer the owner: {body}");
+    let (status, _) = post(&s, &admin2, "/users/admin-one/disable", &format!("_csrf={csrf2}")).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "the new owner may disable another admin");
+    let (status, body) = post(&s, &admin2, "/users/admin-one/reset", &format!("_csrf={csrf2}")).await;
+    assert_eq!(status, StatusCode::OK, "reset re-enables with a setup link");
+    assert!(body.contains("/setup/hs1_"));
+    let (status, body) = post(&s, &admin2, "/users/viewer-one/disable", &format!("_csrf={csrf2}")).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    assert!(
+        accounts::session(&s.pool, viewer.trim_start_matches("halite_id=")).await.unwrap().is_none(),
+        "disabled users are signed out"
+    );
+    let audited = halite_audit::recent(&s.pool, 30).await.unwrap();
+    for action in ["user.disable", "user.reset", "user.owner", "user.role"] {
+        assert!(audited.iter().any(|e| e.action == action), "{action} audited");
     }
 }
