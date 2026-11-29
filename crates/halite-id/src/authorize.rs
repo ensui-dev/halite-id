@@ -451,6 +451,11 @@ async fn consent(
         halite_audit::record(&state.db, event(Outcome::Denied)).await;
         return error_to_app(&req, "access_denied", "the person didn't allow it", &issuer);
     }
+    // The same access check as /authorize: a consent form posted directly mustn't get a
+    // code for an app the person has no role in.
+    if let Some(refusal) = check_access(&state, &req, client, &session, &origin, false, &issuer).await {
+        return refusal;
+    }
     let saved = sqlx::query(
         "INSERT INTO consents (user_id, client_id, scope, granted_at) VALUES (?, ?, ?, ?) \
          ON CONFLICT (user_id, client_id) DO UPDATE SET scope = excluded.scope, granted_at = excluded.granted_at",

@@ -635,3 +635,67 @@ async fn app_roles_gate_sign_in_and_reach_the_tokens() {
     assert!(audited.iter().any(|e| e.action == "oidc.access" && e.outcome == "denied"));
     assert!(audited.iter().any(|e| e.action == "oidc.access.request"));
 }
+
+#[tokio::test]
+async fn a_verifier_without_a_challenge_is_a_pkce_downgrade_and_refused() {
+    let s = site().await;
+    let (cookie, _) = signed_in(&s).await;
+    let mario = accounts::find(&s.pool, "mario-f").await.unwrap();
+    sqlx::query("INSERT INTO consents (user_id, client_id, scope, granted_at) VALUES (?, 'forgejo', 'openid profile email groups', 0)")
+        .bind(mario.id)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let code = || async {
+        let (_, loc, body) = get(&s, Some(&cookie), &auth("forgejo", FORGEJO, "")).await;
+        query_of(&loc.unwrap_or_else(|| panic!("{body}")), "code").unwrap()
+    };
+    let basic = Some(("forgejo", s.forgejo_secret.as_str()));
+    let redirect = "https%3A%2F%2Fgit.example.net%2Fuser%2Foauth2%2Fhalite-id%2Fcallback";
+    let c = code().await;
+    let form =
+        format!("grant_type=authorization_code&code={c}&redirect_uri={redirect}&code_verifier={VERIFIER}");
+    let (status, body) = token(&s, basic, &form).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "{body}");
+    assert!(body["error_description"].as_str().unwrap().contains("no code_challenge"));
+    // Without PKCE on both sides, a confidential client's code still works.
+    let c = code().await;
+    let (status, body) =
+        token(&s, basic, &format!("grant_type=authorization_code&code={c}&redirect_uri={redirect}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn logout_redirects_with_control_characters_are_refused_not_crashed() {
+    let s = site().await;
+    let (status, loc, _) = get(
+        &s,
+        None,
+        "/logout?client_id=forgejo&post_logout_redirect_uri=https%3A%2F%2Fgit.example.net%2F%0D%0ASet-Cookie%3A%20x%3Dy",
+    )
+    .await;
+    assert_eq!((status, loc), (StatusCode::OK, None), "no redirect to it, and no crash");
+}
+
+#[tokio::test]
+async fn a_consent_posted_directly_still_needs_a_role() {
+    use halite_id::access::{self, Approval};
+    let s = site().await;
+    let (cookie, csrf) = signed_in(&s).await;
+    halite_id::groups::add(&s.pool, "forgejo-users", "").await.unwrap();
+    access::set_role(&s.pool, "forgejo", "user", &["forgejo-users".into()], Approval::Auto).await.unwrap();
+    let redirect = "https%3A%2F%2Fgit.example.net%2Fuser%2Foauth2%2Fhalite-id%2Fcallback";
+    let form = format!(
+        "_csrf={csrf}&decision=allow&response_type=code&client_id=forgejo&redirect_uri={redirect}&scope=openid%20profile&state=st4te&nonce=n0nce"
+    );
+    let req = Request::post("/authorize")
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, ISSUER)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(form))
+        .unwrap();
+    let resp = s.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "no code without a role, consent or not");
+    let codes: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM auth_codes").fetch_one(&s.pool).await.unwrap();
+    assert_eq!(codes.0, 0);
+}
