@@ -1,0 +1,40 @@
+# halite-id-backup: a consistent backup of Halite ID's data (database and secret.key)
+# into /var/lib/halite-id/backups, keeping the newest 14. Run daily by
+# halite-id-backup.timer; safe while Halite ID serves. Copy the backups off
+# this server as well, encrypted (e.g. restic, which encrypts by default): each one holds
+# secret.key, which seals the signing keys.
+[Unit]
+Description=Halite ID backup
+Documentation=https://github.com/ensui-dev/docs-halite/blob/main/id/README.md
+After=halite-id.service
+
+[Service]
+Type=oneshot
+User=halite-id
+Group=halite-id
+ExecStart=/usr/local/bin/halite-id backup --keep 14 --config /etc/halite-id/config.toml
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/halite-id
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=

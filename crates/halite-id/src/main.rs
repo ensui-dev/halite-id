@@ -22,6 +22,13 @@
 //!   an administrator approves each person (`admin`); `app role remove <client> <role>`,
 //!   `app roles <client>`. An app with no roles is open to every signed-in user.
 //! - `halite-id access list [--pending]`, `access approve|deny <login> <client> <role>`
+//!
+//! Backups (see the backup module):
+//! - `halite-id backup [--to DIR] [--keep N]`: a consistent copy of the database and
+//!   secret.key under DIR (default `<data_dir>/backups`), keeping the newest N (default 14);
+//!   safe while serving
+//! - `halite-id restore <backup>`: verify, then restore (Halite ID stopped; replaced files
+//!   are kept in `<data_dir>/pre-restore-<time>/`)
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -68,6 +75,24 @@ enum AdminAction {
     AppRoles(String),
     AccessList { pending: bool },
     AccessDecide { login: String, client: String, role: String, approve: bool },
+    Backup { to: Option<PathBuf>, keep: usize },
+    Restore(PathBuf),
+}
+
+/// `backup`'s `--to DIR` and `--keep N` (1–1000, default 14), in any order.
+fn backup_options(mut rest: &[String]) -> Option<AdminAction> {
+    let (mut to, mut keep) = (None, 14);
+    loop {
+        match rest {
+            [] => return Some(AdminAction::Backup { to, keep }),
+            [flag, dir, more @ ..] if flag == "--to" => (to, rest) = (Some(PathBuf::from(dir)), more),
+            [flag, n, more @ ..] if flag == "--keep" => match n.parse::<usize>() {
+                Ok(n) if (1..=1000).contains(&n) => (keep, rest) = (n, more),
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
 }
 
 /// `app role set`'s options in any order.
@@ -163,6 +188,8 @@ fn admin_action(args: &[String]) -> Option<AdminAction> {
             AdminAction::AppRoleRemove { client: s(client), role: s(role) }
         }
         [c, r, client] if c == "app" && r == "roles" => AdminAction::AppRoles(s(client)),
+        [c, rest @ ..] if c == "backup" => return backup_options(rest),
+        [c, from] if c == "restore" && !from.starts_with("--") => AdminAction::Restore(PathBuf::from(from)),
         [c, a] if c == "access" && a == "list" => AdminAction::AccessList { pending: false },
         [c, a, flag] if c == "access" && a == "list" && flag == "--pending" => {
             AdminAction::AccessList { pending: true }
@@ -223,7 +250,8 @@ fn usage() -> String {
          {0} keys rotate [--config PATH]\n       \
          {0} app role set <client> <role> [--group G…] [--approval auto|admin] [--config PATH]\n       \
          {0} app role remove <client> <role> [--config PATH]\n       {0} app roles <client> [--config PATH]\n       \
-         {0} access list [--pending] [--config PATH]\n       {0} access approve|deny <login> <client> <role> [--config PATH]\n\
+         {0} access list [--pending] [--config PATH]\n       {0} access approve|deny <login> <client> <role> [--config PATH]\n       \
+         {0} backup [--to DIR] [--keep N] [--config PATH]\n       {0} restore <backup dir> [--config PATH]\n\
          (default config {1})",
         ABOUT.name,
         config::DEFAULT_PATH
@@ -274,6 +302,21 @@ fn check(path: &Path) -> ExitCode {
 }
 
 async fn serve(config: Config) -> Result<(), String> {
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&config.data_dir)
+            .map_err(|e| format!("{}: {e}", config.data_dir.display()))?;
+    }
+    // Held while serving, so a restore can't replace the database underneath.
+    let _lock = halite_id::backup::lock(&config.data_dir).map_err(|e| match e {
+        halite_id::backup::BackupError::Running(p) => {
+            format!("another halite-id is already serving this data directory (it holds {})", p.display())
+        }
+        other => other.to_string(),
+    })?;
     let pool = db::open(&config.data_dir).await.map_err(|e| e.to_string())?;
     let listener = tokio::net::TcpListener::bind(config.web.listen)
         .await
@@ -518,6 +561,19 @@ async fn access_admin(pool: &sqlx::SqlitePool, action: AdminAction) -> Result<()
     Ok(())
 }
 
+async fn restore_command(config: &Config, from: &Path) -> Result<(), String> {
+    let aside = halite_id::backup::restore(from, &config.data_dir).await.map_err(|e| e.to_string())?;
+    let pool = db::open(&config.data_dir).await.map_err(|e| e.to_string())?;
+    audit_cli(&pool, "backup.restore", &from.display().to_string(), None).await;
+    pool.close().await;
+    println!("Restored {} into {}.", from.display(), config.data_dir.display());
+    if let Some(a) = aside {
+        println!("The files it replaced are in {}.", a.display());
+    }
+    println!("Start Halite ID again: systemctl start halite-id");
+    Ok(())
+}
+
 async fn run_admin(config: &Config, action: AdminAction) -> Result<(), String> {
     let pool = db::open(&config.data_dir).await.map_err(|e| e.to_string())?;
     let result = match action {
@@ -557,6 +613,19 @@ async fn run_admin(config: &Config, action: AdminAction) -> Result<(), String> {
             );
             Ok(())
         }
+        AdminAction::Backup { to, keep } => {
+            let into = to.unwrap_or_else(|| config.data_dir.join("backups"));
+            let done = halite_id::backup::create(&pool, &config.data_dir, &into, keep)
+                .await
+                .map_err(|e| e.to_string())?;
+            audit_cli(&pool, "backup.create", &done.display().to_string(), None).await;
+            println!(
+                "Backup written to {} (keeping the newest {keep}). Copy it off this server too, encrypted: it holds secret.key.",
+                done.display()
+            );
+            Ok(())
+        }
+        AdminAction::Restore(_) => unreachable!("restores run without an open database"),
         a @ (AdminAction::AppRoleSet { .. }
         | AdminAction::AppRoleRemove { .. }
         | AdminAction::AppRoles(_)
@@ -585,7 +654,15 @@ fn admin(path: &Path, action: AdminAction) -> ExitCode {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())
-        .and_then(|rt| rt.block_on(run_admin(&config, action)));
+        .and_then(|rt| {
+            rt.block_on(async {
+                match action {
+                    // A restore replaces the database: it mustn't be opened first.
+                    AdminAction::Restore(from) => restore_command(&config, &from).await,
+                    other => run_admin(&config, other).await,
+                }
+            })
+        });
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -642,6 +719,22 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_backup_and_restore() {
+        let a = |s: &str| admin_action(&s.split(' ').map(str::to_owned).collect::<Vec<_>>());
+        assert_eq!(a("backup"), Some(AdminAction::Backup { to: None, keep: 14 }));
+        assert_eq!(
+            a("backup --keep 3 --to /b"),
+            Some(AdminAction::Backup { to: Some(PathBuf::from("/b")), keep: 3 })
+        );
+        assert_eq!(a("backup --keep 0"), None);
+        assert_eq!(
+            a("restore /b/20261129T030000Z"),
+            Some(AdminAction::Restore(PathBuf::from("/b/20261129T030000Z")))
+        );
+        assert_eq!(a("restore"), None);
+    }
 
     #[test]
     fn parses_the_access_commands() {

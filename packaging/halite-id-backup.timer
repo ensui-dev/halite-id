@@ -1,0 +1,12 @@
+# Runs halite-id-backup.service daily (at a random time in the night, catching up after
+# downtime).
+[Unit]
+Description=Daily Halite ID backup
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

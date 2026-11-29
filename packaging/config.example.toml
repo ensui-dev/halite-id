@@ -1,0 +1,17 @@
+# halite-id configuration: /etc/halite-id/config.toml (root-owned, readable by the
+# halite-id group). Check it with: halite-id check --config /etc/halite-id/config.toml
+
+# Holds the database and secret.key (which seals the ID-token signing keys and client
+# secrets in the database). Back up the whole directory: the database is useless without
+# secret.key. With the systemd unit this is managed by systemd (StateDirectory=halite-id).
+data_dir = "/var/lib/halite-id"
+
+[web]
+# Halite ID listens on loopback; publish it through the Cloudflare Tunnel. (Halite CI/CD
+# on the same server uses 8080.)
+listen = "127.0.0.1:8081"
+# Its public address (https): the OpenID Connect issuer, in every token. Apps are
+# configured with exactly this value, so choose it once.
+public_url = "https://halite-id.example.net"
+# Behind Cloudflare, the client's real address comes in this header.
+client_ip_header = "CF-Connecting-IP"
