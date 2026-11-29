@@ -368,7 +368,12 @@ async fn code_grant(state: &AppState, client: &Client, form: &TokenForm) -> Resu
         (Some(c), Some(v)) if (43..=128).contains(&v.len()) && s256(v) == c => {}
         (Some(_), _) => return Err(invalid("code_verifier doesn't match the code_challenge")),
         (None, _) if client.kind == Kind::Public => return Err(invalid("public clients must use PKCE")),
-        (None, _) => {}
+        // RFC 9700 §2.1.1: a verifier without a challenge means PKCE was stripped from the
+        // authorization request (a downgrade); refuse it.
+        (None, Some(_)) => {
+            return Err(invalid("code_verifier sent, but the authorization request had no code_challenge"));
+        }
+        (None, None) => {}
     }
     let used = sqlx::query("UPDATE auth_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL")
         .bind(now())

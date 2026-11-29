@@ -86,12 +86,16 @@ pub async fn rp_logout(
     let back = match (&client_id, &q.post_logout_redirect_uri) {
         (Some(id), Some(uri)) => {
             let client = clients::find(&state.db, id).await.ok().flatten().filter(|c| !c.disabled);
-            let allowed = client.is_some_and(|c| {
-                c.redirect_uris
-                    .iter()
-                    .filter_map(|r| origin(r))
-                    .any(|o| origin(uri).as_deref() == Some(o.as_str()))
-            });
+            // Nothing that can't be a URL (control characters would also break the
+            // Location header).
+            let clean = !uri.chars().any(|c| c.is_control() || c.is_whitespace());
+            let allowed = clean
+                && client.is_some_and(|c| {
+                    c.redirect_uris
+                        .iter()
+                        .filter_map(|r| origin(r))
+                        .any(|o| origin(uri).as_deref() == Some(o.as_str()))
+                });
             allowed.then(|| {
                 let mut url = uri.clone();
                 if let Some(s) = &q.state {
