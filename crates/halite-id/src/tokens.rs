@@ -218,6 +218,8 @@ struct Grant {
     user_id: i64,
     scope: String,
     auth_time: i64,
+    /// How the person signed in (space-separated), for `amr`.
+    amr: String,
     nonce: Option<String>,
 }
 
@@ -244,6 +246,9 @@ async fn issue(state: &AppState, grant: &Grant) -> Result<Response, Box<Response
     claims["iat"] = json!(now);
     claims["exp"] = json!(now + TOKEN_LIFETIME);
     claims["auth_time"] = json!(grant.auth_time);
+    if !grant.amr.is_empty() {
+        claims["amr"] = json!(grant.amr.split(' ').collect::<Vec<_>>());
+    }
     if let Some(n) = &grant.nonce {
         claims["nonce"] = json!(n);
     }
@@ -262,7 +267,7 @@ async fn issue(state: &AppState, grant: &Grant) -> Result<Response, Box<Response
         .await
         .map_err(|e| server_error(&e.to_string()))?;
     sqlx::query(
-        "INSERT INTO refresh_tokens (token_hash, family, client_id, user_id, scope, auth_time, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO refresh_tokens (token_hash, family, client_id, user_id, scope, auth_time, amr, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(token::hash(&refresh))
     .bind(&grant.family)
@@ -270,6 +275,7 @@ async fn issue(state: &AppState, grant: &Grant) -> Result<Response, Box<Response
     .bind(grant.user_id)
     .bind(&grant.scope)
     .bind(grant.auth_time)
+    .bind(&grant.amr)
     .bind(now)
     .bind(now + REFRESH_LIFETIME)
     .execute(&mut *tx)
@@ -314,7 +320,7 @@ async fn revoke_family(pool: &SqlitePool, family: &str) {
     }
 }
 
-type CodeRow = (String, i64, String, String, Option<String>, Option<String>, i64, i64, Option<i64>);
+type CodeRow = (String, i64, String, String, Option<String>, Option<String>, i64, String, i64, Option<i64>);
 
 async fn code_grant(state: &AppState, client: &Client, form: &TokenForm) -> Result<Grant, Box<Response>> {
     let invalid = |d: &str| oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", d);
@@ -323,14 +329,24 @@ async fn code_grant(state: &AppState, client: &Client, form: &TokenForm) -> Resu
     };
     let hash = token::hash(code);
     let row: Option<CodeRow> = sqlx::query_as(
-        "SELECT client_id, user_id, redirect_uri, scope, nonce, code_challenge, auth_time, expires_at, used_at FROM auth_codes WHERE code_hash = ?",
+        "SELECT client_id, user_id, redirect_uri, scope, nonce, code_challenge, auth_time, amr, expires_at, used_at FROM auth_codes WHERE code_hash = ?",
     )
     .bind(&hash)
     .fetch_optional(&state.db)
     .await
     .map_err(|_| invalid("unknown code"))?;
-    let Some((client_id, user_id, redirect_uri, scope, nonce, challenge, auth_time, expires_at, used_at)) =
-        row
+    let Some((
+        client_id,
+        user_id,
+        redirect_uri,
+        scope,
+        nonce,
+        challenge,
+        auth_time,
+        amr,
+        expires_at,
+        used_at,
+    )) = row
     else {
         return Err(invalid("unknown code"));
     };
@@ -364,10 +380,10 @@ async fn code_grant(state: &AppState, client: &Client, form: &TokenForm) -> Resu
         revoke_family(&state.db, &hash).await;
         return Err(invalid("the code was already used"));
     }
-    Ok(Grant { family: hash, client_id, user_id, scope, auth_time, nonce })
+    Ok(Grant { family: hash, client_id, user_id, scope, auth_time, amr, nonce })
 }
 
-type RefreshRow = (String, String, i64, String, i64, i64, Option<i64>, Option<i64>);
+type RefreshRow = (String, String, i64, String, i64, String, i64, Option<i64>, Option<i64>);
 
 async fn refresh_grant(state: &AppState, client: &Client, form: &TokenForm) -> Result<Grant, Box<Response>> {
     let invalid = |d: &str| oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", d);
@@ -376,13 +392,14 @@ async fn refresh_grant(state: &AppState, client: &Client, form: &TokenForm) -> R
     };
     let hash = token::hash(refresh);
     let row: Option<RefreshRow> = sqlx::query_as(
-        "SELECT family, client_id, user_id, scope, auth_time, expires_at, used_at, revoked_at FROM refresh_tokens WHERE token_hash = ?",
+        "SELECT family, client_id, user_id, scope, auth_time, amr, expires_at, used_at, revoked_at FROM refresh_tokens WHERE token_hash = ?",
     )
     .bind(&hash)
     .fetch_optional(&state.db)
     .await
     .map_err(|_| invalid("unknown refresh token"))?;
-    let Some((family, client_id, user_id, scope, auth_time, expires_at, used_at, revoked_at)) = row else {
+    let Some((family, client_id, user_id, scope, auth_time, amr, expires_at, used_at, revoked_at)) = row
+    else {
         return Err(invalid("unknown refresh token"));
     };
     if client_id != client.client_id {
@@ -409,7 +426,7 @@ async fn refresh_grant(state: &AppState, client: &Client, form: &TokenForm) -> R
         revoke_family(&state.db, &family).await;
         return Err(invalid("the refresh token was already used; sign in again"));
     }
-    Ok(Grant { family, client_id, user_id, scope, auth_time, nonce: None })
+    Ok(Grant { family, client_id, user_id, scope, auth_time, amr, nonce: None })
 }
 
 async fn token_endpoint(

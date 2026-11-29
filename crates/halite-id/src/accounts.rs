@@ -412,17 +412,28 @@ pub struct Origin {
     pub user_agent: Option<String>,
 }
 
+/// Authentication methods (RFC 8176) recorded for each way of signing in.
+pub mod amr {
+    /// Password only (the first step).
+    pub const PASSWORD: &str = "pwd";
+    /// Password and an authenticator-app code, or a recovery code (also a one-time password).
+    pub const ONE_TIME_CODE: &str = "pwd otp mfa";
+    /// Password and a passkey or security key that verified the user.
+    pub const PASSKEY: &str = "pwd hwk user mfa";
+}
+
 async fn new_session(
     pool: &SqlitePool,
     user_id: i64,
     stage: &str,
+    amr: &str,
     origin: &Origin,
 ) -> Result<String, sqlx::Error> {
     let secret = token::new_token("hc1_");
     let lifetime = if stage == "full" { ABSOLUTE_LIFETIME } else { PASSWORD_STAGE_LIFETIME };
     sqlx::query(
-        "INSERT INTO sessions (token_hash, user_id, stage, csrf, created_at, last_seen_at, expires_at, address, user_agent) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO sessions (token_hash, user_id, stage, csrf, created_at, last_seen_at, expires_at, address, user_agent, amr) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(token::hash(&secret))
     .bind(user_id)
@@ -433,6 +444,7 @@ async fn new_session(
     .bind(now() + secs(lifetime))
     .bind(&origin.address)
     .bind(origin.user_agent.as_deref().map(|u| u.chars().take(200).collect::<String>()))
+    .bind(amr)
     .execute(pool)
     .await?;
     Ok(secret)
@@ -467,7 +479,7 @@ pub async fn sign_in_password(
     .await
     .unwrap_or(false);
     match (ok, row) {
-        (true, Some((id, ..))) => Ok(new_session(pool, id, "password", origin).await?),
+        (true, Some((id, ..))) => Ok(new_session(pool, id, "password", amr::PASSWORD, origin).await?),
         _ => Err(AccountError::SignIn),
     }
 }
@@ -512,7 +524,7 @@ pub async fn sign_in_code(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(new_session(pool, user_id, "full", origin).await?)
+    Ok(new_session(pool, user_id, "full", amr::ONE_TIME_CODE, origin).await?)
 }
 
 /// The second step with a recovery code instead of an authenticator code: uses the code
@@ -539,7 +551,7 @@ pub async fn sign_in_recovery(
         return Err(AccountError::SignIn);
     }
     sqlx::query("DELETE FROM sessions WHERE token_hash = ?").bind(token::hash(pending)).execute(pool).await?;
-    Ok(new_session(pool, user_id, "full", origin).await?)
+    Ok(new_session(pool, user_id, "full", amr::ONE_TIME_CODE, origin).await?)
 }
 
 /// The user waiting for a second factor in a `password` session, if it's still valid.
@@ -576,7 +588,7 @@ pub async fn finish_second_factor(
     if gone.rows_affected() != 1 {
         return Err(AccountError::SignIn);
     }
-    Ok(new_session(pool, user_id, "full", origin).await?)
+    Ok(new_session(pool, user_id, "full", amr::PASSKEY, origin).await?)
 }
 
 /// The session for a cookie value, if it's valid (not expired, idle or of a disabled
