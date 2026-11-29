@@ -612,16 +612,20 @@ async fn app_roles_gate_sign_in_and_reach_the_tokens() {
     assert_eq!(status, StatusCode::OK, "{tokens}");
     let claims = verified_claims(&s, tokens["id_token"].as_str().unwrap()).await;
     assert_eq!(claims["roles"], serde_json::json!(["admin"]));
+    assert_eq!(
+        claims["amr"],
+        serde_json::json!(["pwd", "otp", "mfa"]),
+        "signed in with an authenticator code"
+    );
 
     // Roles follow the groups at refresh; with none left, the refresh is refused.
     halite_id::groups::add_member(&s.pool, "app-users", "mario-f").await.unwrap();
     let refresh = |t: &str| format!("grant_type=refresh_token&client_id=app&refresh_token={t}");
     let (status, next) = token(&s, None, &refresh(tokens["refresh_token"].as_str().unwrap())).await;
     assert_eq!(status, StatusCode::OK, "{next}");
-    assert_eq!(
-        verified_claims(&s, next["id_token"].as_str().unwrap()).await["roles"],
-        serde_json::json!(["admin", "user"])
-    );
+    let refreshed = verified_claims(&s, next["id_token"].as_str().unwrap()).await;
+    assert_eq!(refreshed["roles"], serde_json::json!(["admin", "user"]));
+    assert_eq!(refreshed["amr"], serde_json::json!(["pwd", "otp", "mfa"]), "amr survives refreshes");
     halite_id::groups::remove_member(&s.pool, "app-admins", "mario-f").await.unwrap();
     halite_id::groups::remove_member(&s.pool, "app-users", "mario-f").await.unwrap();
     let (status, body) = token(&s, None, &refresh(next["refresh_token"].as_str().unwrap())).await;

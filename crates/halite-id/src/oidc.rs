@@ -36,7 +36,7 @@ pub fn discovery_document(issuer: &str) -> serde_json::Value {
         "scopes_supported": SCOPES,
         "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
         "code_challenge_methods_supported": ["S256"],
-        "claims_supported": ["sub", "iss", "aud", "exp", "iat", "auth_time", "nonce", "preferred_username", "name", "email", "email_verified", "groups"],
+        "claims_supported": ["sub", "iss", "aud", "exp", "iat", "auth_time", "amr", "roles", "nonce", "preferred_username", "name", "email", "email_verified", "groups"],
     })
 }
 

@@ -256,6 +256,15 @@ async fn register_a_passkey_then_sign_in_with_it() {
     let signed_in =
         accounts::session(&s.pool, full_cookie.trim_start_matches("halite_id=")).await.unwrap().unwrap();
     assert_eq!(signed_in.stage, "full");
+    let (amr,): (String,) = sqlx::query_as("SELECT amr FROM sessions WHERE token_hash = ?")
+        .bind(halite_auth::token::hash(full_cookie.trim_start_matches("halite_id=")))
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        amr, "pwd hwk user mfa",
+        "a passkey sign-in is recorded as a hardware key with user verification"
+    );
     assert!(
         accounts::session(&s.pool, pcookie.trim_start_matches("halite_id=")).await.unwrap().is_none(),
         "the pending session is gone"

@@ -211,15 +211,16 @@ async fn has_consent(pool: &SqlitePool, user_id: i64, client_id: &str, scopes: &
     row.is_some_and(|(granted,)| scopes.iter().all(|s| granted.split(' ').any(|g| g == *s)))
 }
 
-/// When the person signed in (the session's start), for `auth_time`.
-async fn auth_time(pool: &SqlitePool, cookie: &str) -> i64 {
-    sqlx::query_as::<_, (i64,)>("SELECT created_at FROM sessions WHERE token_hash = ?")
+/// When and how the person signed in (the session's start and methods), for the ID
+/// token's `auth_time` and `amr`.
+async fn auth_time(pool: &SqlitePool, cookie: &str) -> (i64, String) {
+    sqlx::query_as::<_, (i64, String)>("SELECT created_at, amr FROM sessions WHERE token_hash = ?")
         .bind(token::hash(cookie))
         .fetch_optional(pool)
         .await
         .ok()
         .flatten()
-        .map_or_else(now, |(t,)| t)
+        .unwrap_or_else(|| (now(), String::new()))
 }
 
 async fn issue_code(
@@ -228,13 +229,13 @@ async fn issue_code(
     client: &Client,
     session: &Session,
     scopes: &[&str],
-    auth_time: i64,
+    (auth_time, amr): (i64, String),
     origin: &crate::accounts::Origin,
 ) -> Response {
     let code = token::new_token("hco_");
     let stored = sqlx::query(
-        "INSERT INTO auth_codes (code_hash, client_id, user_id, redirect_uri, scope, nonce, code_challenge, auth_time, created_at, expires_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO auth_codes (code_hash, client_id, user_id, redirect_uri, scope, nonce, code_challenge, auth_time, amr, created_at, expires_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(token::hash(&code))
     .bind(&client.client_id)
@@ -244,6 +245,7 @@ async fn issue_code(
     .bind(&req.nonce)
     .bind(&req.code_challenge)
     .bind(auth_time)
+    .bind(&amr)
     .bind(now())
     .bind(now() + CODE_LIFETIME)
     .execute(&state.db)
