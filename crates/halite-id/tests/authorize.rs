@@ -109,6 +109,17 @@ fn query_of(location: &str, key: &str) -> Option<String> {
         .map(|v| v.replace("%3A", ":").replace("%2F", "/").replace("%20", " "))
 }
 
+/// Where a form post's "continue" page sends the browser: posts that end on another
+/// site get a page with a meta refresh, not a redirect (CSP `form-action` blocks those).
+async fn continued(resp: axum::response::Response) -> String {
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(!resp.headers().contains_key(header::LOCATION));
+    let page = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    let start = page.find("url='").expect("a meta refresh") + 5;
+    let end = start + page[start..].find('\'').unwrap();
+    page[start..end].replace("&amp;", "&")
+}
+
 fn auth(client: &str, redirect: &str, extra: &str) -> String {
     let enc = |s: &str| s.replace(':', "%3A").replace('/', "%2F");
     format!(
@@ -234,11 +245,9 @@ async fn third_party_apps_ask_for_consent_once() {
             .body(Body::from(body))
             .unwrap()
     };
-    let denied = s.app.clone().oneshot(post("deny")).await.unwrap();
-    let loc = denied.headers()[header::LOCATION].to_str().unwrap().to_owned();
+    let loc = continued(s.app.clone().oneshot(post("deny")).await.unwrap()).await;
     assert_eq!(query_of(&loc, "error").as_deref(), Some("access_denied"));
-    let allowed = s.app.clone().oneshot(post("allow")).await.unwrap();
-    let loc = allowed.headers()[header::LOCATION].to_str().unwrap().to_owned();
+    let loc = continued(s.app.clone().oneshot(post("allow")).await.unwrap()).await;
     assert!(loc.starts_with(FORGEJO) && query_of(&loc, "code").is_some(), "{loc}");
     let (status, loc, _) = get(&s, Some(&cookie), &auth("forgejo", FORGEJO, "")).await;
     assert_eq!(status, StatusCode::SEE_OTHER, "consent remembered");
@@ -432,7 +441,7 @@ async fn token_requests_are_checked() {
         )))
         .unwrap();
     let resp = s.app.clone().oneshot(consent).await.unwrap();
-    let code = query_of(resp.headers()[header::LOCATION].to_str().unwrap(), "code").unwrap();
+    let code = query_of(&continued(resp).await, "code").unwrap();
     let form = format!(
         "grant_type=authorization_code&code={code}&redirect_uri={}",
         FORGEJO.replace(':', "%3A").replace('/', "%2F")
