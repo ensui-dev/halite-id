@@ -35,6 +35,7 @@ pub fn routes() -> Router<AppState> {
         .route("/users/{login}/role", post(set_role))
         .route("/users/{login}/reset", post(reset_user))
         .route("/users/{login}/disable", post(disable_user))
+        .route("/users/{login}/owner", post(make_owner))
 }
 
 async fn record(
@@ -573,7 +574,7 @@ async fn admin(state: &AppState, headers: &HeaderMap, csrf: Option<&str>) -> Res
 
 async fn users_body(state: &AppState, session: &Session, message: Option<(Tone, Markup)>) -> Markup {
     let all = accounts::list(&state.db).await.unwrap_or_default();
-    let roles = [Role::Member, Role::Admin];
+    let roles: &[Role] = if session.user.owner { &[Role::Member, Role::Admin] } else { &[Role::Member] };
     html! {
         h1 { "Users" }
         @if let Some((tone, text)) = message {
@@ -589,28 +590,40 @@ async fn users_body(state: &AppState, session: &Session, message: Option<(Tone, 
                 label for="email" { "Email" }
                 input #email name="email" type="email" required maxlength="254" placeholder="mario@example.net";
                 label for="role" { "Role" }
-                select #role name="role" { @for r in roles { option value=(r.as_str()) selected[r == Role::Member] { (r.as_str()) } } }
+                select #role name="role" { @for r in roles { option value=(r.as_str()) selected[*r == Role::Member] { (r.as_str()) } } }
                 button type="submit" { "Add and show the setup link" }
             }
-            p.muted { "Members sign in to the Halite apps; admins also manage users, groups and the apps that sign in here. What someone may do in each app comes from their groups." }
+            p.muted { "Members sign in to the Halite apps; admins also manage users, groups and the apps that sign in here. Only the owner makes, changes, resets or disables admins. What someone may do in each app comes from their groups." }
         }))
         (ui::table(&["User", "Role", "Status", ""], &all.iter().map(|u| {
             let me = u.id == session.user.id;
+            // Admin rows are the owner's to change; the owner's own row is changed by
+            // making someone else the owner first.
+            let locked = me || u.owner || (u.role() == Role::Admin && !session.user.owner);
             let status = if u.disabled_at.is_some() { ui::badge(Tone::Bad, "disabled") } else if u.ready { ui::badge(Tone::Good, "active") } else { ui::badge(Tone::Warn, "setup pending") };
             vec![
                 html! { strong { (u.login) } @if me { " " span.muted { "(you)" } } },
-                if me || u.disabled_at.is_some() { html! { (u.role) } } else { html! {
+                if locked || u.disabled_at.is_some() { html! { (u.role) @if u.owner { " · owner" } } } else { html! {
                     form.inline method="post" action=(format!("/users/{}/role", u.login)) {
                         input type="hidden" name="_csrf" value=(session.csrf);
                         select name="role" aria-label=(format!("Role of {}", u.login)) {
-                            @for r in roles { option value=(r.as_str()) selected[r == u.role()] { (r.as_str()) } }
+                            @for r in roles { option value=(r.as_str()) selected[*r == u.role()] { (r.as_str()) } }
                         }
                         button.link type="submit" { "Change" }
                     }
                 } },
                 status,
-                if me { html! { a href="/account" { "Your account" } } } else { html! {
+                if me { html! { a href="/account" { "Your account" } } } else if locked { html! {
+                    @if u.owner { span.muted { "The owner" } } @else { span.muted { "Only the owner changes admins" } }
+                } } else { html! {
                     div.actions {
+                        @if session.user.owner && u.role() == Role::Admin && u.disabled_at.is_none() {
+                            form method="post" action=(format!("/users/{}/owner", u.login))
+                                hx-confirm=(format!("Make {} the owner? You stay an admin, but only {} will then manage admins.", u.login, u.login)) {
+                                input type="hidden" name="_csrf" value=(session.csrf);
+                                button.link type="submit" { "Make owner" }
+                            }
+                        }
                         form method="post" action=(format!("/users/{}/reset", u.login))
                             hx-confirm=(format!("Reset {}? Their password and authenticator are cleared, they're signed out, and they get a new setup link.", u.login)) {
                             input type="hidden" name="_csrf" value=(session.csrf);
@@ -689,6 +702,15 @@ async fn add_user(
         )
         .await;
     };
+    if role == Role::Admin && !session.user.owner {
+        return users_page(
+            &state,
+            &session,
+            StatusCode::FORBIDDEN,
+            Some((Tone::Bad, html! { "Only the owner can add admins. Add them as a member; the owner can make them an admin." })),
+        )
+        .await;
+    }
     let email = form.email.trim();
     let new = NewUser { login, display_name: &form.name, email, role };
     match accounts::add(&state.db, &new).await {
@@ -715,6 +737,7 @@ async fn guard(
     session: &Session,
     login: &str,
     removes_admin: bool,
+    promotes: bool,
 ) -> Result<accounts::UserRow, Markup> {
     if login == session.user.login {
         return Err(
@@ -722,6 +745,15 @@ async fn guard(
         );
     }
     let target = accounts::find(&state.db, login).await.map_err(|e| html! { (e.to_string()) })?;
+    // Admins manage members; only the owner makes, changes, resets or disables admins.
+    if (target.role() == Role::Admin || promotes) && !session.user.owner {
+        return Err(
+            html! { "Only the owner can make someone an admin, or change, reset or disable an admin." },
+        );
+    }
+    if target.owner {
+        return Err(html! { (login) " is the owner. Make another admin the owner first." });
+    }
     if removes_admin
         && target.role() == Role::Admin
         && target.disabled_at.is_none()
@@ -760,7 +792,7 @@ async fn set_role(
         )
         .await;
     };
-    if let Err(m) = guard(&state, &session, &login, role != Role::Admin).await {
+    if let Err(m) = guard(&state, &session, &login, role != Role::Admin, role == Role::Admin).await {
         return users_page(&state, &session, StatusCode::CONFLICT, Some((Tone::Bad, m))).await;
     }
     if accounts::set_role(&state.db, &login, role).await.is_ok() {
@@ -792,7 +824,7 @@ async fn reset_user(
         Ok(s) => s,
         Err(r) => return *r,
     };
-    if let Err(m) = guard(&state, &session, &login, false).await {
+    if let Err(m) = guard(&state, &session, &login, false, false).await {
         return users_page(&state, &session, StatusCode::CONFLICT, Some((Tone::Bad, m))).await;
     }
     match accounts::reset(&state.db, &login).await {
@@ -824,11 +856,40 @@ async fn disable_user(
         Ok(s) => s,
         Err(r) => return *r,
     };
-    if let Err(m) = guard(&state, &session, &login, true).await {
+    if let Err(m) = guard(&state, &session, &login, true, false).await {
         return users_page(&state, &session, StatusCode::CONFLICT, Some((Tone::Bad, m))).await;
     }
     if accounts::disable(&state.db, &login).await.is_ok() {
         record(&state, &session.user.login, "user.disable", Some(&login), Outcome::Ok, &origin).await;
     }
     Redirect::to("/users").into_response()
+}
+
+/// Hands ownership to another enabled admin (the owner only).
+async fn make_owner(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Client(origin): Client,
+    Path(login): Path<String>,
+    Form(form): Form<RoleForm>,
+) -> Response {
+    let session = match admin(&state, &headers, Some(&form.csrf)).await {
+        Ok(s) => s,
+        Err(r) => return *r,
+    };
+    if !session.user.owner {
+        let m = html! { "Only the owner can hand over ownership." };
+        return users_page(&state, &session, StatusCode::FORBIDDEN, Some((Tone::Bad, m))).await;
+    }
+    match accounts::transfer_ownership(&state.db, &login).await {
+        Ok(()) => {
+            record(&state, &session.user.login, "user.owner", Some(&login), Outcome::Ok, &origin).await;
+            // A fresh page: this request's session still says we're the owner.
+            Redirect::to("/users").into_response()
+        }
+        Err(e) => {
+            users_page(&state, &session, StatusCode::CONFLICT, Some((Tone::Bad, html! { (e.to_string()) })))
+                .await
+        }
+    }
 }

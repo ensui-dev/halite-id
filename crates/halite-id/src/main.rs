@@ -10,6 +10,8 @@
 //! - `halite-id user add <login> --email EMAIL --name "NAME" [--admin]`: prints a one-time
 //!   setup link (password and two-factor)
 //! - `halite-id user reset|disable <login>` and `halite-id user list`
+//! - `halite-id user role <login> admin|member` and `halite-id user owner <login>` (make an
+//!   enabled admin the owner; also the way to recover ownership if the owner's account is lost)
 //! - `halite-id group add <name> [--description TEXT]`, `group remove <name>`, `group list`
 //! - `halite-id group join|leave <group> <login>`, `group members <group>`
 //! - `halite-id audit [--limit N]`: the latest audit events
@@ -58,6 +60,8 @@ enum AdminAction {
     UserReset(String),
     UserDisable(String),
     UserList,
+    UserRole { login: String, role: Role },
+    UserOwner(String),
     GroupAdd { name: String, description: String },
     GroupRemove(String),
     GroupList,
@@ -161,6 +165,10 @@ fn admin_action(args: &[String]) -> Option<AdminAction> {
         [c, a, login] if c == "user" && a == "reset" => AdminAction::UserReset(s(login)),
         [c, a, login] if c == "user" && a == "disable" => AdminAction::UserDisable(s(login)),
         [c, a] if c == "user" && a == "list" => AdminAction::UserList,
+        [c, a, login, role] if c == "user" && a == "role" => {
+            AdminAction::UserRole { login: s(login), role: role.parse().ok()? }
+        }
+        [c, a, login] if c == "user" && a == "owner" => AdminAction::UserOwner(s(login)),
         [c, a, name] if c == "group" && a == "add" => {
             AdminAction::GroupAdd { name: s(name), description: String::new() }
         }
@@ -242,6 +250,7 @@ fn usage() -> String {
         "usage: {0} --version\n       {0} check [--config PATH]\n       {0} serve [--config PATH]\n       \
          {0} user add <login> --email EMAIL --name NAME [--admin] [--config PATH]\n       \
          {0} user reset|disable <login> [--config PATH]\n       {0} user list [--config PATH]\n       \
+         {0} user role <login> admin|member [--config PATH]\n       {0} user owner <login> [--config PATH]\n       \
          {0} group add <name> [--description TEXT] [--config PATH]\n       {0} group remove <name> [--config PATH]\n       \
          {0} group list [--config PATH]\n       {0} group join|leave <group> <login> [--config PATH]\n       \
          {0} group members <group> [--config PATH]\n       {0} audit [--limit N] [--config PATH]\n       \
@@ -399,8 +408,29 @@ async fn user_admin(pool: &sqlx::SqlitePool, config: &Config, action: AdminActio
                 } else {
                     "setup pending"
                 };
-                println!("{}: {} <{}>, {}, {state}", u.login, u.display_name, u.email, u.role);
+                let owner = if u.owner { " (owner)" } else { "" };
+                println!("{}: {} <{}>, {}{owner}, {state}", u.login, u.display_name, u.email, u.role);
             }
+        }
+        // The server's command line can do what the owner does, including recovering
+        // ownership if the owner's account is lost.
+        AdminAction::UserRole { login, role } => {
+            let target = accounts::find(pool, &login).await.map_err(|x| x.to_string())?;
+            if role != Role::Admin
+                && target.role() == Role::Admin
+                && target.disabled_at.is_none()
+                && accounts::active_admins(pool).await.map_err(|x| x.to_string())? <= 1
+            {
+                return Err(format!("{login} is the last admin"));
+            }
+            accounts::set_role(pool, &login, role).await.map_err(|x| x.to_string())?;
+            audit_cli(pool, "user.role", &login, Some(&format!("role {}", role.as_str()))).await;
+            println!("{login} is now {}.", role.as_str());
+        }
+        AdminAction::UserOwner(login) => {
+            accounts::transfer_ownership(pool, &login).await.map_err(|x| x.to_string())?;
+            audit_cli(pool, "user.owner", &login, None).await;
+            println!("{login} is now the owner: they make, change, reset and disable admins.");
         }
         _ => unreachable!("only user actions reach user_admin"),
     }
@@ -580,7 +610,9 @@ async fn run_admin(config: &Config, action: AdminAction) -> Result<(), String> {
         a @ (AdminAction::UserAdd { .. }
         | AdminAction::UserReset(_)
         | AdminAction::UserDisable(_)
-        | AdminAction::UserList) => user_admin(&pool, config, a).await,
+        | AdminAction::UserList
+        | AdminAction::UserRole { .. }
+        | AdminAction::UserOwner(_)) => user_admin(&pool, config, a).await,
         AdminAction::Audit(limit) => {
             let mut entries = halite_audit::recent(&pool, limit).await.map_err(|e| e.to_string())?;
             entries.reverse();
