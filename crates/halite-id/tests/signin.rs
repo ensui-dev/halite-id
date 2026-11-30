@@ -494,7 +494,17 @@ async fn signing_in_returns_to_where_the_app_sent_you() {
         Some("/login/code?next=%2Fauthorize%3Fclient_id%3Dforgejo%26state%3Dabc")
     );
     let p = b.post("/login/code", &[("code", &code(&secret, 0)), ("next", next)]).await;
-    assert_eq!(p.location.as_deref(), Some(next), "back to the app's request");
+    // Back to the app's request, by a page that moves on by itself: CSP form-action covers
+    // every redirect after a form post, and /authorize goes on to the app's site.
+    assert_eq!((p.status, p.location.as_deref()), (StatusCode::OK, None));
+    assert!(
+        p.body.contains(
+            r#"<meta http-equiv="refresh" content="0; url='/authorize?client_id=forgejo&amp;state=abc'">"#
+        ),
+        "{}",
+        p.body
+    );
+    assert_eq!(b.get("/").await.status, StatusCode::OK, "the session cookie came with the page");
     let again = b.get("/login?next=%2Fauthorize%3Fx%3D1").await;
     assert_eq!(again.location.as_deref(), Some("/authorize?x=1"), "already signed in: straight back");
     let evil = b.post("/login/code", &[("code", "123456"), ("next", "https://evil.example/")]).await;

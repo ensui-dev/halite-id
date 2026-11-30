@@ -79,6 +79,50 @@ pub(crate) fn html_response(status: StatusCode, page: Markup) -> Response {
     (status, [(header::CACHE_CONTROL, "no-store")], Html(page.into_string())).into_response()
 }
 
+/// Browsers apply CSP `form-action` to every redirect that follows a form post, so a post
+/// that ends on another site (the app's `redirect_uri`, directly from the consent form or
+/// through `/authorize` after the sign-in code) would be blocked. Such posts get a page
+/// that moves on by itself instead: a meta refresh isn't a form navigation. Same-site
+/// redirects stay redirects.
+async fn leave_form(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let posted = request.method() == axum::http::Method::POST;
+    let response = next.run(request).await;
+    if !posted || !response.status().is_redirection() {
+        return response;
+    }
+    let Some(target) = response.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()) else {
+        return response;
+    };
+    if !leaves_site(target) {
+        return response;
+    }
+    // Quotes can't end the URL early in the refresh value.
+    let target = target.replace('\'', "%27");
+    let body = html! {
+        (maud::DOCTYPE)
+        html lang="en" {
+            head {
+                meta charset="utf-8";
+                meta http-equiv="refresh" content=(format!("0; url='{target}'"));
+                title { "Continue" }
+            }
+            body { p { "Taking you back to the app. " a href=(target) { "Continue" } } }
+        }
+    };
+    let mut page = html_response(StatusCode::OK, body);
+    for cookie in response.headers().get_all(header::SET_COOKIE) {
+        page.headers_mut().append(header::SET_COOKIE, cookie.clone());
+    }
+    page
+}
+
+/// Whether a redirect target is on another site, or is `/authorize` (which may send the
+/// browser on to one).
+fn leaves_site(target: &str) -> bool {
+    let local = target.starts_with('/') && !target.starts_with("//") && !target.starts_with("/\\");
+    !local || target == "/authorize" || target.starts_with("/authorize?")
+}
+
 /// The router with every route and layer.
 pub fn router(state: AppState) -> Router {
     let https = state.https;
@@ -94,6 +138,7 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::tokens::routes())
         .merge(crate::passkeys::routes())
         .fallback(not_found)
+        .layer(axum::middleware::from_fn(leave_form))
         .layer(axum::middleware::from_fn_with_state(state.clone(), crate::signin::check_origin))
         .with_state(state);
     halite_ui::web::harden(app, https)
@@ -136,4 +181,25 @@ async fn healthz(State(state): State<AppState>) -> Response {
 async fn not_found() -> Response {
     let body = html! { h1 { "Not found" } p { a href="/" { "Halite ID" } } };
     html_response(StatusCode::NOT_FOUND, halite_ui::public_page(APP, "Not found", &body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::leaves_site;
+
+    #[test]
+    fn which_redirects_leave_the_site() {
+        for local in ["/", "/login/code?next=%2Fauthorize", "/account", "/authorized"] {
+            assert!(!leaves_site(local), "{local}");
+        }
+        for away in [
+            "https://ci.example.net/cb?code=x",
+            "//evil.example/",
+            "/\\evil.example",
+            "/authorize",
+            "/authorize?x=1",
+        ] {
+            assert!(leaves_site(away), "{away}");
+        }
+    }
 }
