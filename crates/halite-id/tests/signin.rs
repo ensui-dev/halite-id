@@ -303,6 +303,8 @@ async fn setup_links_check_passwords_and_codes_and_work_once() {
 #[tokio::test]
 async fn disabling_a_user_signs_them_out() {
     let mut b = Browser::new().await;
+    // Someone else is the owner (the first admin), who couldn't be disabled.
+    add_user(&b.pool, "owner-x", Role::Admin).await.unwrap();
     let secret = set_up(&mut b, "mario-f").await;
     sign_in(&mut b, "mario-f", &secret, 0).await;
     assert_eq!(b.get("/").await.status, StatusCode::OK);
