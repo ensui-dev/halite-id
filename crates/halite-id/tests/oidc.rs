@@ -15,7 +15,7 @@ const ISSUER: &str = "https://id.example.net";
 async fn app() -> (axum::Router, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
-    let pool = db::open(&data).await.unwrap();
+    let pool = db::open(&data, &halite_db::testing::database_url().await).await.unwrap();
     let keys = Arc::new(halite_id::secrets::Sealer::load_or_create(&data).unwrap());
     (router(AppState::new(pool, About::new("halite-id", "0.1.0"), ISSUER, None).with_keys(keys)), dir)
 }

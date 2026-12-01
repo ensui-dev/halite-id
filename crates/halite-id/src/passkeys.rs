@@ -14,7 +14,7 @@ use halite_audit::{Event, Outcome};
 use halite_auth::token;
 use serde::Deserialize;
 use serde_json::json;
-use sqlx::SqlitePool;
+use sqlx::PgPool;
 
 use crate::accounts::{Session, unix_now};
 use crate::signin::{self, Client, require};
@@ -92,9 +92,9 @@ pub fn rp_id(public_url: &str) -> String {
 ///
 /// # Errors
 /// The database error.
-pub async fn list(pool: &SqlitePool, user_id: i64) -> Result<Vec<PasskeyRow>, sqlx::Error> {
+pub async fn list(pool: &PgPool, user_id: i64) -> Result<Vec<PasskeyRow>, sqlx::Error> {
     sqlx::query_as::<_, PasskeyRow>(
-        "SELECT id, name, created_at, last_used_at FROM passkeys WHERE user_id = ? ORDER BY id DESC",
+        "SELECT id, name, created_at, last_used_at FROM passkeys WHERE user_id = $1 ORDER BY id DESC",
     )
     .bind(user_id)
     .fetch_all(pool)
@@ -105,8 +105,8 @@ pub async fn list(pool: &SqlitePool, user_id: i64) -> Result<Vec<PasskeyRow>, sq
 ///
 /// # Errors
 /// The database error.
-pub async fn credential_ids(pool: &SqlitePool, user_id: i64) -> Result<Vec<Vec<u8>>, sqlx::Error> {
-    let rows: Vec<(Vec<u8>,)> = sqlx::query_as("SELECT credential_id FROM passkeys WHERE user_id = ?")
+pub async fn credential_ids(pool: &PgPool, user_id: i64) -> Result<Vec<Vec<u8>>, sqlx::Error> {
+    let rows: Vec<(Vec<u8>,)> = sqlx::query_as("SELECT credential_id FROM passkeys WHERE user_id = $1")
         .bind(user_id)
         .fetch_all(pool)
         .await?;
@@ -118,13 +118,13 @@ pub async fn credential_ids(pool: &SqlitePool, user_id: i64) -> Result<Vec<Vec<u
 /// # Errors
 /// The database error.
 pub async fn new_challenge(
-    pool: &SqlitePool,
+    pool: &PgPool,
     session_cookie: &str,
     purpose: &str,
 ) -> Result<Vec<u8>, sqlx::Error> {
     let challenge = token::random::<32>().to_vec();
     sqlx::query(
-        "INSERT INTO webauthn_challenges (session_hash, purpose, challenge, expires_at) VALUES (?, ?, ?, ?) \
+        "INSERT INTO webauthn_challenges (session_hash, purpose, challenge, expires_at) VALUES ($1, $2, $3, $4) \
          ON CONFLICT (session_hash, purpose) DO UPDATE SET challenge = excluded.challenge, expires_at = excluded.expires_at",
     )
     .bind(token::hash(session_cookie))
@@ -141,12 +141,12 @@ pub async fn new_challenge(
 /// # Errors
 /// The database error.
 pub async fn take_challenge(
-    pool: &SqlitePool,
+    pool: &PgPool,
     session_cookie: &str,
     purpose: &str,
 ) -> Result<Option<Vec<u8>>, sqlx::Error> {
     let row: Option<(Vec<u8>, i64)> = sqlx::query_as(
-        "DELETE FROM webauthn_challenges WHERE session_hash = ? AND purpose = ? RETURNING challenge, expires_at",
+        "DELETE FROM webauthn_challenges WHERE session_hash = $1 AND purpose = $2 RETURNING challenge, expires_at",
     )
     .bind(token::hash(session_cookie))
     .bind(purpose)
@@ -288,7 +288,7 @@ async fn register(
     };
     let name: String = body.name.trim().chars().filter(|c| !c.is_control()).take(60).collect();
     let name = if name.is_empty() { "Passkey".to_owned() } else { name };
-    let inserted = sqlx::query("INSERT INTO passkeys (user_id, credential_id, alg, public_key, sign_count, name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    let inserted = sqlx::query("INSERT INTO passkeys (user_id, credential_id, alg, public_key, sign_count, name, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)")
         .bind(session.user.id)
         .bind(&cred.credential_id)
         .bind(cred.alg)
@@ -349,7 +349,7 @@ async fn remove(
             .into_response();
     }
     let removed: Option<(String,)> =
-        sqlx::query_as("DELETE FROM passkeys WHERE id = ? AND user_id = ? RETURNING name")
+        sqlx::query_as("DELETE FROM passkeys WHERE id = $1 AND user_id = $2 RETURNING name")
             .bind(id)
             .bind(session.user.id)
             .fetch_optional(&state.db)
@@ -481,7 +481,7 @@ async fn signin_submit(
         return deny(&state, &login, &origin, "malformed".into()).await;
     };
     let stored: Option<(i64, i64, Vec<u8>, i64)> = sqlx::query_as(
-        "SELECT id, alg, public_key, sign_count FROM passkeys WHERE credential_id = ? AND user_id = ?",
+        "SELECT id, alg, public_key, sign_count FROM passkeys WHERE credential_id = $1 AND user_id = $2",
     )
     .bind(&cred_id)
     .bind(session.user.id)
@@ -506,7 +506,7 @@ async fn signin_submit(
         Ok(c) => c,
         Err(e) => return deny(&state, &login, &origin, e).await,
     };
-    let _ = sqlx::query("UPDATE passkeys SET sign_count = ?, last_used_at = ? WHERE id = ?")
+    let _ = sqlx::query("UPDATE passkeys SET sign_count = $1, last_used_at = $2 WHERE id = $3")
         .bind(i64::from(new_count))
         .bind(now())
         .bind(id)

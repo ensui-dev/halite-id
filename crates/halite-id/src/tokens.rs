@@ -21,7 +21,7 @@ use halite_audit::{Event, Outcome};
 use halite_auth::token;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::SqlitePool;
+use sqlx::PgPool;
 
 use crate::accounts::unix_now;
 use crate::clients::{self, Client, Kind};
@@ -122,11 +122,7 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
 
 /// The client making the request, authenticated. Basic credentials are URL-encoded
 /// `client_id:client_secret` (RFC 6749 §2.3.1).
-async fn authenticate(
-    pool: &SqlitePool,
-    headers: &HeaderMap,
-    form: &TokenForm,
-) -> Result<Client, Box<Response>> {
+async fn authenticate(pool: &PgPool, headers: &HeaderMap, form: &TokenForm) -> Result<Client, Box<Response>> {
     let basic = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -171,14 +167,9 @@ pub fn s256(verifier: &str) -> String {
 /// The ID token's and userinfo's claims for a user and the granted scopes.
 /// `None` if the account is disabled, or the app declares roles and none applies to the
 /// person any more (they left its groups, or an approval was withdrawn).
-async fn claims_for(
-    pool: &SqlitePool,
-    user_id: i64,
-    client_id: &str,
-    scope: &str,
-) -> Option<(Value, String)> {
+async fn claims_for(pool: &PgPool, user_id: i64, client_id: &str, scope: &str) -> Option<(Value, String)> {
     let row: Option<(String, String, String, bool, Option<i64>)> = sqlx::query_as(
-        "SELECT login, display_name, email, email_verified, disabled_at FROM users WHERE id = ?",
+        "SELECT login, display_name, email, email_verified, disabled_at FROM users WHERE id = $1",
     )
     .bind(user_id)
     .fetch_optional(pool)
@@ -256,7 +247,7 @@ async fn issue(state: &AppState, grant: &Grant) -> Result<Response, Box<Response
     let access = token::new_token("hat_");
     let refresh = token::new_token("hrt_");
     let mut tx = state.db.begin().await.map_err(|e| server_error(&e.to_string()))?;
-    sqlx::query("INSERT INTO access_tokens (token_hash, family, client_id, user_id, scope, expires_at) VALUES (?, ?, ?, ?, ?, ?)")
+    sqlx::query("INSERT INTO access_tokens (token_hash, family, client_id, user_id, scope, expires_at) VALUES ($1, $2, $3, $4, $5, $6)")
         .bind(token::hash(&access))
         .bind(&grant.family)
         .bind(&grant.client_id)
@@ -267,7 +258,7 @@ async fn issue(state: &AppState, grant: &Grant) -> Result<Response, Box<Response
         .await
         .map_err(|e| server_error(&e.to_string()))?;
     sqlx::query(
-        "INSERT INTO refresh_tokens (token_hash, family, client_id, user_id, scope, auth_time, amr, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO refresh_tokens (token_hash, family, client_id, user_id, scope, auth_time, amr, created_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(token::hash(&refresh))
     .bind(&grant.family)
@@ -308,11 +299,11 @@ async fn issue(state: &AppState, grant: &Grant) -> Result<Response, Box<Response
 }
 
 /// Revokes every token of a family (a reused code or refresh token).
-async fn revoke_family(pool: &SqlitePool, family: &str) {
+async fn revoke_family(pool: &PgPool, family: &str) {
     let now = now();
     for sql in [
-        "UPDATE access_tokens SET revoked_at = coalesce(revoked_at, ?) WHERE family = ?",
-        "UPDATE refresh_tokens SET revoked_at = coalesce(revoked_at, ?) WHERE family = ?",
+        "UPDATE access_tokens SET revoked_at = coalesce(revoked_at, $1) WHERE family = $2",
+        "UPDATE refresh_tokens SET revoked_at = coalesce(revoked_at, $1) WHERE family = $2",
     ] {
         if let Err(e) = sqlx::query(sql).bind(now).bind(family).execute(pool).await {
             tracing::error!("cannot revoke a token family: {e}");
@@ -329,7 +320,7 @@ async fn code_grant(state: &AppState, client: &Client, form: &TokenForm) -> Resu
     };
     let hash = token::hash(code);
     let row: Option<CodeRow> = sqlx::query_as(
-        "SELECT client_id, user_id, redirect_uri, scope, nonce, code_challenge, auth_time, amr, expires_at, used_at FROM auth_codes WHERE code_hash = ?",
+        "SELECT client_id, user_id, redirect_uri, scope, nonce, code_challenge, auth_time, amr, expires_at, used_at FROM auth_codes WHERE code_hash = $1",
     )
     .bind(&hash)
     .fetch_optional(&state.db)
@@ -375,7 +366,7 @@ async fn code_grant(state: &AppState, client: &Client, form: &TokenForm) -> Resu
         }
         (None, None) => {}
     }
-    let used = sqlx::query("UPDATE auth_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL")
+    let used = sqlx::query("UPDATE auth_codes SET used_at = $1 WHERE code_hash = $2 AND used_at IS NULL")
         .bind(now())
         .bind(&hash)
         .execute(&state.db)
@@ -397,7 +388,7 @@ async fn refresh_grant(state: &AppState, client: &Client, form: &TokenForm) -> R
     };
     let hash = token::hash(refresh);
     let row: Option<RefreshRow> = sqlx::query_as(
-        "SELECT family, client_id, user_id, scope, auth_time, amr, expires_at, used_at, revoked_at FROM refresh_tokens WHERE token_hash = ?",
+        "SELECT family, client_id, user_id, scope, auth_time, amr, expires_at, used_at, revoked_at FROM refresh_tokens WHERE token_hash = $1",
     )
     .bind(&hash)
     .fetch_optional(&state.db)
@@ -421,12 +412,13 @@ async fn refresh_grant(state: &AppState, client: &Client, form: &TokenForm) -> R
     if expires_at <= now() {
         return Err(invalid("the refresh token expired"));
     }
-    let used = sqlx::query("UPDATE refresh_tokens SET used_at = ? WHERE token_hash = ? AND used_at IS NULL")
-        .bind(now())
-        .bind(&hash)
-        .execute(&state.db)
-        .await
-        .map_err(|_| invalid("unknown refresh token"))?;
+    let used =
+        sqlx::query("UPDATE refresh_tokens SET used_at = $1 WHERE token_hash = $2 AND used_at IS NULL")
+            .bind(now())
+            .bind(&hash)
+            .execute(&state.db)
+            .await
+            .map_err(|_| invalid("unknown refresh token"))?;
     if used.rows_affected() != 1 {
         revoke_family(&state.db, &family).await;
         return Err(invalid("the refresh token was already used; sign in again"));
@@ -477,7 +469,7 @@ async fn userinfo(State(state): State<AppState>, headers: HeaderMap) -> Response
         return unauthorized();
     };
     let row: Option<(i64, String, String)> = sqlx::query_as(
-        "SELECT user_id, scope, client_id FROM access_tokens WHERE token_hash = ? AND expires_at > ? AND revoked_at IS NULL",
+        "SELECT user_id, scope, client_id FROM access_tokens WHERE token_hash = $1 AND expires_at > $2 AND revoked_at IS NULL",
     )
     .bind(token::hash(bearer.trim()))
     .bind(now())

@@ -123,7 +123,7 @@ impl Device {
 
 struct Site {
     app: axum::Router,
-    pool: sqlx::SqlitePool,
+    pool: sqlx::PgPool,
     secret: String,
     _dir: tempfile::TempDir,
 }
@@ -131,7 +131,7 @@ struct Site {
 async fn site() -> Site {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
-    let pool = db::open(&data).await.unwrap();
+    let pool = db::open(&data, &halite_db::testing::database_url().await).await.unwrap();
     let keys = Arc::new(halite_id::secrets::Sealer::load_or_create(&data).unwrap());
     let app =
         router(AppState::new(pool.clone(), About::new("halite-id", "0.1.0"), ORIGIN, None).with_keys(keys));
@@ -274,7 +274,7 @@ async fn register_a_passkey_then_sign_in_with_it() {
     let signed_in =
         accounts::session(&s.pool, full_cookie.trim_start_matches("halite_id=")).await.unwrap().unwrap();
     assert_eq!(signed_in.stage, "full");
-    let (amr,): (String,) = sqlx::query_as("SELECT amr FROM sessions WHERE token_hash = ?")
+    let (amr,): (String,) = sqlx::query_as("SELECT amr FROM sessions WHERE token_hash = $1")
         .bind(halite_auth::token::hash(full_cookie.trim_start_matches("halite_id=")))
         .fetch_one(&s.pool)
         .await

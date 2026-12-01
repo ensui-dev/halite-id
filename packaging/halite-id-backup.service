@@ -1,4 +1,5 @@
-# halite-id-backup: a consistent backup of Halite ID's data (database and secret.key)
+# halite-id-backup: a consistent backup of Halite ID's data (pg_dump of its database and
+# secret.key)
 # into /var/lib/halite-id/backups, keeping the newest 14. Run daily by
 # halite-id-backup.timer; safe while Halite ID serves. Copy the backups off
 # this server as well, encrypted (e.g. restic, which encrypts by default): each one holds
@@ -6,7 +7,7 @@
 [Unit]
 Description=Halite ID backup
 Documentation=https://github.com/ensui-dev/docs-halite/blob/main/id/README.md
-After=halite-id.service
+After=halite-id.service postgresql.service
 
 [Service]
 Type=oneshot

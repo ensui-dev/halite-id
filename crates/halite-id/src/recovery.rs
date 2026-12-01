@@ -4,7 +4,7 @@
 //! are stored. Making a new set replaces the old one.
 
 use halite_auth::token;
-use sqlx::SqlitePool;
+use sqlx::PgPool;
 
 use crate::accounts::unix_now;
 
@@ -46,12 +46,12 @@ pub fn normalise(typed: &str) -> Option<String> {
 ///
 /// # Errors
 /// The database error.
-pub async fn new_set(pool: &SqlitePool, user_id: i64) -> Result<Vec<String>, sqlx::Error> {
+pub async fn new_set(pool: &PgPool, user_id: i64) -> Result<Vec<String>, sqlx::Error> {
     let codes: Vec<String> = (0..CODES).map(|_| one_code()).collect();
     let mut tx = pool.begin().await?;
-    sqlx::query("DELETE FROM recovery_codes WHERE user_id = ?").bind(user_id).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM recovery_codes WHERE user_id = $1").bind(user_id).execute(&mut *tx).await?;
     for c in &codes {
-        sqlx::query("INSERT INTO recovery_codes (user_id, code_hash, created_at) VALUES (?, ?, ?)")
+        sqlx::query("INSERT INTO recovery_codes (user_id, code_hash, created_at) VALUES ($1, $2, $3)")
             .bind(user_id)
             .bind(token::hash(c))
             .bind(now())
@@ -66,10 +66,10 @@ pub async fn new_set(pool: &SqlitePool, user_id: i64) -> Result<Vec<String>, sql
 ///
 /// # Errors
 /// The database error.
-pub async fn use_code(pool: &SqlitePool, user_id: i64, typed: &str) -> Result<bool, sqlx::Error> {
+pub async fn use_code(pool: &PgPool, user_id: i64, typed: &str) -> Result<bool, sqlx::Error> {
     let Some(code) = normalise(typed) else { return Ok(false) };
     let r = sqlx::query(
-        "UPDATE recovery_codes SET used_at = ? WHERE user_id = ? AND code_hash = ? AND used_at IS NULL",
+        "UPDATE recovery_codes SET used_at = $1 WHERE user_id = $2 AND code_hash = $3 AND used_at IS NULL",
     )
     .bind(now())
     .bind(user_id)
@@ -83,9 +83,9 @@ pub async fn use_code(pool: &SqlitePool, user_id: i64, typed: &str) -> Result<bo
 ///
 /// # Errors
 /// The database error.
-pub async fn remaining(pool: &SqlitePool, user_id: i64) -> Result<i64, sqlx::Error> {
+pub async fn remaining(pool: &PgPool, user_id: i64) -> Result<i64, sqlx::Error> {
     let (n,): (i64,) =
-        sqlx::query_as("SELECT count(*) FROM recovery_codes WHERE user_id = ? AND used_at IS NULL")
+        sqlx::query_as("SELECT count(*) FROM recovery_codes WHERE user_id = $1 AND used_at IS NULL")
             .bind(user_id)
             .fetch_one(pool)
             .await?;

@@ -3,9 +3,9 @@
 use halite_id::accounts::{self, AccountError, NewUser, Role};
 use halite_id::{db, groups};
 
-async fn pool() -> (tempfile::TempDir, sqlx::SqlitePool) {
+async fn pool() -> (tempfile::TempDir, sqlx::PgPool) {
     let dir = tempfile::tempdir().unwrap();
-    let pool = db::open(&dir.path().join("data")).await.unwrap();
+    let pool = db::open(&dir.path().join("data"), &halite_db::testing::database_url().await).await.unwrap();
     (dir, pool)
 }
 
@@ -103,11 +103,11 @@ async fn groups_hold_users_and_name_the_claim() {
 
 #[test]
 fn the_audit_migration_is_the_shared_schema() {
-    let migration = include_str!("../migrations/0003_audit.sql");
+    let migration = include_str!("../migrations/0002_audit.sql");
     assert_eq!(
         migration,
         halite_audit::SCHEMA,
-        "keep migrations/0003_audit.sql identical to halite-audit's schema"
+        "keep migrations/0002_audit.sql identical to halite-audit's schema"
     );
 }
 
@@ -124,16 +124,16 @@ async fn a_reset_leaves_nothing_from_before_working() {
             0,
         ),
         (
-            "INSERT INTO passkeys (user_id, credential_id, alg, public_key, name, created_at) VALUES (?, x'01', -7, x'02', 'phone', 0)",
+            "INSERT INTO passkeys (user_id, credential_id, alg, public_key, name, created_at) VALUES ($1, '\\x01', -7, '\\x02', 'phone', 0)",
             1,
         ),
-        ("INSERT INTO recovery_codes (user_id, code_hash, created_at) VALUES (?, 'h', 0)", 1),
+        ("INSERT INTO recovery_codes (user_id, code_hash, created_at) VALUES ($1, 'h', 0)", 1),
         (
-            "INSERT INTO access_tokens (token_hash, family, client_id, user_id, scope, expires_at) VALUES ('a', 'f', 'app', ?, 'openid', 9999999999)",
+            "INSERT INTO access_tokens (token_hash, family, client_id, user_id, scope, expires_at) VALUES ('a', 'f', 'app', $1, 'openid', 9999999999)",
             1,
         ),
         (
-            "INSERT INTO refresh_tokens (token_hash, family, client_id, user_id, scope, auth_time, created_at, expires_at) VALUES ('r', 'f', 'app', ?, 'openid', 0, 0, 9999999999)",
+            "INSERT INTO refresh_tokens (token_hash, family, client_id, user_id, scope, auth_time, created_at, expires_at) VALUES ('r', 'f', 'app', $1, 'openid', 0, 0, 9999999999)",
             1,
         ),
     ] {
@@ -146,15 +146,15 @@ async fn a_reset_leaves_nothing_from_before_working() {
         let pool = pool.clone();
         async move { sqlx::query_as::<_, (i64,)>(sql).bind(id).fetch_one(&pool).await.unwrap().0 }
     };
-    assert_eq!(count("SELECT count(*) FROM passkeys WHERE user_id = ?").await, 0, "passkeys");
-    assert_eq!(count("SELECT count(*) FROM recovery_codes WHERE user_id = ?").await, 0, "recovery codes");
+    assert_eq!(count("SELECT count(*) FROM passkeys WHERE user_id = $1").await, 0, "passkeys");
+    assert_eq!(count("SELECT count(*) FROM recovery_codes WHERE user_id = $1").await, 0, "recovery codes");
     assert_eq!(
-        count("SELECT count(*) FROM access_tokens WHERE user_id = ? AND revoked_at IS NULL").await,
+        count("SELECT count(*) FROM access_tokens WHERE user_id = $1 AND revoked_at IS NULL").await,
         0,
         "access tokens"
     );
     assert_eq!(
-        count("SELECT count(*) FROM refresh_tokens WHERE user_id = ? AND revoked_at IS NULL").await,
+        count("SELECT count(*) FROM refresh_tokens WHERE user_id = $1 AND revoked_at IS NULL").await,
         0,
         "refresh tokens"
     );

@@ -10,7 +10,7 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::get;
 use halite_core::{About, Check, Health, Status};
 use halite_ui::{Markup, html};
-use sqlx::SqlitePool;
+use sqlx::PgPool;
 
 use crate::db;
 
@@ -21,7 +21,7 @@ pub const APP: &str = "Halite ID";
 #[derive(Debug, Clone)]
 pub struct AppState {
     /// The database.
-    pub db: SqlitePool,
+    pub db: PgPool,
     /// Name and version, for the health report.
     pub about: About,
     /// `scheme://host[:port]` of the public URL (the Origin browsers must send).
@@ -46,7 +46,7 @@ impl AppState {
     /// # Panics
     /// If `client_ip_header` isn't a valid header name (validated with the config).
     #[must_use]
-    pub fn new(db: SqlitePool, about: About, public_url: &str, client_ip_header: Option<&str>) -> Self {
+    pub fn new(db: PgPool, about: About, public_url: &str, client_ip_header: Option<&str>) -> Self {
         Self {
             db,
             about,

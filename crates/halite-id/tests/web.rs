@@ -9,7 +9,7 @@ use tower::ServiceExt;
 
 async fn app() -> (axum::Router, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    let pool = db::open(&dir.path().join("data")).await.unwrap();
+    let pool = db::open(&dir.path().join("data"), &halite_db::testing::database_url().await).await.unwrap();
     (router(AppState::new(pool, About::new("halite-id", "0.1.0"), "https://id.example.net", None)), dir)
 }
 

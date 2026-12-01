@@ -1,7 +1,7 @@
 //! Groups: named sets of users, sent to apps in the `groups` claim. Each app maps group
 //! names to its own roles (e.g. Halite CI/CD's `deployers` → deployer).
 
-use sqlx::SqlitePool;
+use sqlx::PgPool;
 
 use crate::accounts::unix_now;
 
@@ -49,12 +49,12 @@ fn valid_name(name: &str) -> bool {
 ///
 /// # Errors
 /// [`GroupError::BadName`] or [`GroupError::Exists`].
-pub async fn add(pool: &SqlitePool, name: &str, description: &str) -> Result<(), GroupError> {
+pub async fn add(pool: &PgPool, name: &str, description: &str) -> Result<(), GroupError> {
     if !valid_name(name) {
         return Err(GroupError::BadName);
     }
     let description: String = description.trim().chars().filter(|c| !c.is_control()).take(200).collect();
-    match sqlx::query("INSERT INTO groups (name, description, created_at) VALUES (?, ?, ?)")
+    match sqlx::query("INSERT INTO groups (name, description, created_at) VALUES ($1, $2, $3)")
         .bind(name)
         .bind(description)
         .bind(now())
@@ -71,15 +71,15 @@ pub async fn add(pool: &SqlitePool, name: &str, description: &str) -> Result<(),
 ///
 /// # Errors
 /// The database error.
-pub async fn remove(pool: &SqlitePool, name: &str) -> Result<bool, GroupError> {
-    Ok(sqlx::query("DELETE FROM groups WHERE name = ?").bind(name).execute(pool).await?.rows_affected() == 1)
+pub async fn remove(pool: &PgPool, name: &str) -> Result<bool, GroupError> {
+    Ok(sqlx::query("DELETE FROM groups WHERE name = $1").bind(name).execute(pool).await?.rows_affected() == 1)
 }
 
 /// Every group, by name, with its member count.
 ///
 /// # Errors
 /// The database error.
-pub async fn list(pool: &SqlitePool) -> Result<Vec<GroupRow>, GroupError> {
+pub async fn list(pool: &PgPool) -> Result<Vec<GroupRow>, GroupError> {
     Ok(sqlx::query_as::<_, GroupRow>(
         "SELECT g.id, g.name, g.description, (SELECT count(*) FROM group_members m WHERE m.group_id = g.id) AS members \
          FROM groups g ORDER BY g.name",
@@ -88,11 +88,11 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<GroupRow>, GroupError> {
     .await?)
 }
 
-async fn ids(pool: &SqlitePool, group: &str, login: &str) -> Result<(i64, i64), GroupError> {
+async fn ids(pool: &PgPool, group: &str, login: &str) -> Result<(i64, i64), GroupError> {
     let g: Option<(i64,)> =
-        sqlx::query_as("SELECT id FROM groups WHERE name = ?").bind(group).fetch_optional(pool).await?;
+        sqlx::query_as("SELECT id FROM groups WHERE name = $1").bind(group).fetch_optional(pool).await?;
     let u: Option<(i64,)> =
-        sqlx::query_as("SELECT id FROM users WHERE login = ?").bind(login).fetch_optional(pool).await?;
+        sqlx::query_as("SELECT id FROM users WHERE login = $1").bind(login).fetch_optional(pool).await?;
     match (g, u) {
         (Some((g,)), Some((u,))) => Ok((g, u)),
         (None, _) => Err(GroupError::NotFound(format!("group {group}"))),
@@ -104,14 +104,16 @@ async fn ids(pool: &SqlitePool, group: &str, login: &str) -> Result<(i64, i64), 
 ///
 /// # Errors
 /// [`GroupError::NotFound`] or the database error.
-pub async fn add_member(pool: &SqlitePool, group: &str, login: &str) -> Result<(), GroupError> {
+pub async fn add_member(pool: &PgPool, group: &str, login: &str) -> Result<(), GroupError> {
     let (g, u) = ids(pool, group, login).await?;
-    sqlx::query("INSERT OR IGNORE INTO group_members (group_id, user_id, added_at) VALUES (?, ?, ?)")
-        .bind(g)
-        .bind(u)
-        .bind(now())
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "INSERT INTO group_members (group_id, user_id, added_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+    )
+    .bind(g)
+    .bind(u)
+    .bind(now())
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -119,9 +121,9 @@ pub async fn add_member(pool: &SqlitePool, group: &str, login: &str) -> Result<(
 ///
 /// # Errors
 /// [`GroupError::NotFound`] or the database error.
-pub async fn remove_member(pool: &SqlitePool, group: &str, login: &str) -> Result<bool, GroupError> {
+pub async fn remove_member(pool: &PgPool, group: &str, login: &str) -> Result<bool, GroupError> {
     let (g, u) = ids(pool, group, login).await?;
-    Ok(sqlx::query("DELETE FROM group_members WHERE group_id = ? AND user_id = ?")
+    Ok(sqlx::query("DELETE FROM group_members WHERE group_id = $1 AND user_id = $2")
         .bind(g)
         .bind(u)
         .execute(pool)
@@ -134,12 +136,12 @@ pub async fn remove_member(pool: &SqlitePool, group: &str, login: &str) -> Resul
 ///
 /// # Errors
 /// [`GroupError::NotFound`] or the database error.
-pub async fn members(pool: &SqlitePool, group: &str) -> Result<Vec<String>, GroupError> {
+pub async fn members(pool: &PgPool, group: &str) -> Result<Vec<String>, GroupError> {
     let g: Option<(i64,)> =
-        sqlx::query_as("SELECT id FROM groups WHERE name = ?").bind(group).fetch_optional(pool).await?;
+        sqlx::query_as("SELECT id FROM groups WHERE name = $1").bind(group).fetch_optional(pool).await?;
     let Some((g,)) = g else { return Err(GroupError::NotFound(format!("group {group}"))) };
     let rows: Vec<(String,)> = sqlx::query_as(
-        "SELECT u.login FROM group_members m JOIN users u ON u.id = m.user_id WHERE m.group_id = ? ORDER BY u.login",
+        "SELECT u.login FROM group_members m JOIN users u ON u.id = m.user_id WHERE m.group_id = $1 ORDER BY u.login",
     )
     .bind(g)
     .fetch_all(pool)
@@ -151,9 +153,9 @@ pub async fn members(pool: &SqlitePool, group: &str) -> Result<Vec<String>, Grou
 ///
 /// # Errors
 /// The database error.
-pub async fn of_user(pool: &SqlitePool, user_id: i64) -> Result<Vec<String>, sqlx::Error> {
+pub async fn of_user(pool: &PgPool, user_id: i64) -> Result<Vec<String>, sqlx::Error> {
     let rows: Vec<(String,)> = sqlx::query_as(
-        "SELECT g.name FROM group_members m JOIN groups g ON g.id = m.group_id WHERE m.user_id = ? ORDER BY g.name",
+        "SELECT g.name FROM group_members m JOIN groups g ON g.id = m.group_id WHERE m.user_id = $1 ORDER BY g.name",
     )
     .bind(user_id)
     .fetch_all(pool)

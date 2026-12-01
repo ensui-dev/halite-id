@@ -1,10 +1,16 @@
 # halite-id configuration: /etc/halite-id/config.toml (root-owned, readable by the
 # halite-id group). Check it with: halite-id check --config /etc/halite-id/config.toml
 
-# Holds the database and secret.key (which seals the ID-token signing keys and client
-# secrets in the database). Back up the whole directory: the database is useless without
-# secret.key. With the systemd unit this is managed by systemd (StateDirectory=halite-id).
+# Holds secret.key, which seals the ID-token signing keys and client secrets stored in the
+# database: the database is useless without it. With the systemd unit this is managed by
+# systemd (StateDirectory=halite-id). `halite-id backup` saves it together with a dump of
+# the database.
 data_dir = "/var/lib/halite-id"
+
+# The PostgreSQL database. The default reaches the local server over its Unix socket with
+# peer authentication: the halite-id system user is the database role, no password.
+# install-id.sh creates the role and the database for this default.
+# database_url = "postgres:///halite_id?host=/run/postgresql"
 
 [web]
 # Halite ID listens on loopback; publish it through the Cloudflare Tunnel. (Halite CI/CD

@@ -9,6 +9,12 @@
 #
 # Safe to run again: an upgrade replaces the binary and the units, keeps the configuration
 # and data, and restarts the service.
+#
+# The database lives in the local PostgreSQL (install it first; Debian: apt install
+# postgresql). For the default database_url the script creates the halite-id role and the
+# halite_id database. An installation from before PostgreSQL (data in
+# /var/lib/halite-id/halite.db) is moved across once, with the service stopped; the old
+# file is kept as halite.db.pre-postgres.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -30,7 +36,7 @@ while [ $# -gt 0 ]; do
     --name) [ $# -ge 2 ] || die "--name needs a name"; name=$2; shift ;;
     --binary) [ $# -ge 2 ] || die "--binary needs a path"; binary=$2; shift ;;
     --no-start) start=0 ;;
-    -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option $1 (see --help)" ;;
   esac
   shift
@@ -67,6 +73,27 @@ fi
 chgrp -R "$user" /etc/halite-id
 chmod -R g-w,o-rwx /etc/halite-id
 
+# PostgreSQL: the role and the database for the default database_url (peer authentication
+# over the local socket: the system user is the role, no password).
+default_url="postgres:///halite_id?host=/run/postgresql"
+db_url=$(sed -n 's/^database_url *= *"\(.*\)".*/\1/p' "$config" | tail -1)
+if [ "${db_url:-$default_url}" = "$default_url" ]; then
+  { command -v psql >/dev/null 2>&1 && id -u postgres >/dev/null 2>&1; } \
+    || die "PostgreSQL isn't installed: install it first (Debian: apt install postgresql), then run this script again"
+  if [ -d /run/systemd/system ]; then systemctl start postgresql; fi
+  pg() { (cd / && runuser -u postgres -- psql -X -q -t -A -v ON_ERROR_STOP=1 -c "$1"); }
+  if [ "$(pg "SELECT 1 FROM pg_roles WHERE rolname = '$user'")" != 1 ]; then
+    pg "CREATE ROLE \"$user\" LOGIN"
+    say "created the PostgreSQL role $user"
+  fi
+  if [ "$(pg "SELECT 1 FROM pg_database WHERE datname = 'halite_id'")" != 1 ]; then
+    pg "CREATE DATABASE halite_id OWNER \"$user\""
+    say "created the PostgreSQL database halite_id"
+  fi
+else
+  say "database_url is set in $config: using that database as configured (create it beforehand)"
+fi
+
 for unit in halite-id.service halite-id-backup.service halite-id-backup.timer; do
   install -m 0644 -o root -g root "$here/$unit" "/etc/systemd/system/$unit.new"
   mv -f "/etc/systemd/system/$unit.new" "/etc/systemd/system/$unit"
@@ -84,9 +111,24 @@ if grep -q 'halite-id.example.net' "$config"; then
   exit 0
 fi
 
-# The first admin before the service starts: both would otherwise create the database and
-# apply its migrations at the same moment, and SQLite migrations aren't locked between
-# processes. (`user add` creates the database; the service then finds it up to date.)
+# Before PostgreSQL the data was in an SQLite file: move it across once, service stopped.
+old_db=/var/lib/halite-id/halite.db
+if [ -f "$old_db" ]; then
+  if [ -d /run/systemd/system ] && systemctl is-active --quiet halite-id; then
+    systemctl stop halite-id
+    say "stopped halite-id to move its data"
+  fi
+  say "moving the data from $old_db (SQLite) into PostgreSQL..."
+  as_service migrate-from-sqlite "$old_db" --config "$config" \
+    || die "moving the data failed (see above); $old_db is unchanged. To go back, install the previous release again."
+  # Keep the old file (with its WAL files, renamed alike so SQLite still pairs them).
+  for suffix in "" -wal -shm; do
+    if [ -e "$old_db$suffix" ]; then mv "$old_db$suffix" "$old_db.pre-postgres$suffix"; fi
+  done
+  say "moved; the old database is kept as $old_db.pre-postgres (delete it once all is well)"
+fi
+
+# The first admin before the service starts, so their setup link is printed here.
 if [ -n "$admin" ]; then
   as_service user add "$admin" --email "$email" --name "$name" --admin --config "$config"
 fi

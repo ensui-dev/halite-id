@@ -3,9 +3,9 @@
 use halite_id::clients::{self, ClientError, Kind};
 use halite_id::db;
 
-async fn pool() -> (tempfile::TempDir, sqlx::SqlitePool) {
+async fn pool() -> (tempfile::TempDir, sqlx::PgPool) {
     let dir = tempfile::tempdir().unwrap();
-    let pool = db::open(&dir.path().join("data")).await.unwrap();
+    let pool = db::open(&dir.path().join("data"), &halite_db::testing::database_url().await).await.unwrap();
     (dir, pool)
 }
 

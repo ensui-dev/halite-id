@@ -15,7 +15,7 @@ use axum::routing::get;
 use halite_audit::{Event, Outcome};
 use halite_auth::token;
 use serde::Deserialize;
-use sqlx::SqlitePool;
+use sqlx::PgPool;
 
 use crate::accounts::{Session, unix_now};
 use crate::clients::{self, Client, Kind};
@@ -199,9 +199,9 @@ fn validate<'a>(
     Ok((client, scopes))
 }
 
-async fn has_consent(pool: &SqlitePool, user_id: i64, client_id: &str, scopes: &[&str]) -> bool {
+async fn has_consent(pool: &PgPool, user_id: i64, client_id: &str, scopes: &[&str]) -> bool {
     let row: Option<(String,)> =
-        sqlx::query_as("SELECT scope FROM consents WHERE user_id = ? AND client_id = ?")
+        sqlx::query_as("SELECT scope FROM consents WHERE user_id = $1 AND client_id = $2")
             .bind(user_id)
             .bind(client_id)
             .fetch_optional(pool)
@@ -213,8 +213,8 @@ async fn has_consent(pool: &SqlitePool, user_id: i64, client_id: &str, scopes: &
 
 /// When and how the person signed in (the session's start and methods), for the ID
 /// token's `auth_time` and `amr`.
-async fn auth_time(pool: &SqlitePool, cookie: &str) -> (i64, String) {
-    sqlx::query_as::<_, (i64, String)>("SELECT created_at, amr FROM sessions WHERE token_hash = ?")
+async fn auth_time(pool: &PgPool, cookie: &str) -> (i64, String) {
+    sqlx::query_as::<_, (i64, String)>("SELECT created_at, amr FROM sessions WHERE token_hash = $1")
         .bind(token::hash(cookie))
         .fetch_optional(pool)
         .await
@@ -235,7 +235,7 @@ async fn issue_code(
     let code = token::new_token("hco_");
     let stored = sqlx::query(
         "INSERT INTO auth_codes (code_hash, client_id, user_id, redirect_uri, scope, nonce, code_challenge, auth_time, amr, created_at, expires_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(token::hash(&code))
     .bind(&client.client_id)
@@ -457,7 +457,7 @@ async fn consent(
         return refusal;
     }
     let saved = sqlx::query(
-        "INSERT INTO consents (user_id, client_id, scope, granted_at) VALUES (?, ?, ?, ?) \
+        "INSERT INTO consents (user_id, client_id, scope, granted_at) VALUES ($1, $2, $3, $4) \
          ON CONFLICT (user_id, client_id) DO UPDATE SET scope = excluded.scope, granted_at = excluded.granted_at",
     )
     .bind(session.user.id)

@@ -7,7 +7,7 @@
 //! administrator approved that person for it. Approval is a gate on top of the groups:
 //! leaving every granting group removes the role even if it was approved.
 
-use sqlx::SqlitePool;
+use sqlx::PgPool;
 
 use crate::accounts::unix_now;
 
@@ -97,7 +97,7 @@ pub struct AppRole {
 /// # Errors
 /// [`AccessError`] for an unknown app or group, a bad role name, or the database error.
 pub async fn set_role(
-    pool: &SqlitePool,
+    pool: &PgPool,
     client_id: &str,
     role: &str,
     groups: &[String],
@@ -107,7 +107,7 @@ pub async fn set_role(
         return Err(AccessError::BadRole);
     }
     let mut tx = pool.begin().await?;
-    let app: Option<(String,)> = sqlx::query_as("SELECT client_id FROM clients WHERE client_id = ?")
+    let app: Option<(String,)> = sqlx::query_as("SELECT client_id FROM clients WHERE client_id = $1")
         .bind(client_id)
         .fetch_optional(&mut *tx)
         .await?;
@@ -117,11 +117,11 @@ pub async fn set_role(
     let mut group_ids = Vec::new();
     for g in groups {
         let id: Option<(i64,)> =
-            sqlx::query_as("SELECT id FROM groups WHERE name = ?").bind(g).fetch_optional(&mut *tx).await?;
+            sqlx::query_as("SELECT id FROM groups WHERE name = $1").bind(g).fetch_optional(&mut *tx).await?;
         group_ids.push(id.ok_or_else(|| AccessError::NoGroup(g.clone()))?.0);
     }
     sqlx::query(
-        "INSERT INTO app_roles (client_id, role, approval, created_at) VALUES (?, ?, ?, ?) \
+        "INSERT INTO app_roles (client_id, role, approval, created_at) VALUES ($1, $2, $3, $4) \
          ON CONFLICT (client_id, role) DO UPDATE SET approval = excluded.approval",
     )
     .bind(client_id)
@@ -130,13 +130,13 @@ pub async fn set_role(
     .bind(now())
     .execute(&mut *tx)
     .await?;
-    sqlx::query("DELETE FROM app_role_groups WHERE client_id = ? AND role = ?")
+    sqlx::query("DELETE FROM app_role_groups WHERE client_id = $1 AND role = $2")
         .bind(client_id)
         .bind(role)
         .execute(&mut *tx)
         .await?;
     for id in group_ids {
-        sqlx::query("INSERT OR IGNORE INTO app_role_groups (client_id, role, group_id) VALUES (?, ?, ?)")
+        sqlx::query("INSERT INTO app_role_groups (client_id, role, group_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING")
             .bind(client_id)
             .bind(role)
             .bind(id)
@@ -151,8 +151,8 @@ pub async fn set_role(
 ///
 /// # Errors
 /// The database error.
-pub async fn remove_role(pool: &SqlitePool, client_id: &str, role: &str) -> Result<bool, AccessError> {
-    let done = sqlx::query("DELETE FROM app_roles WHERE client_id = ? AND role = ?")
+pub async fn remove_role(pool: &PgPool, client_id: &str, role: &str) -> Result<bool, AccessError> {
+    let done = sqlx::query("DELETE FROM app_roles WHERE client_id = $1 AND role = $2")
         .bind(client_id)
         .bind(role)
         .execute(pool)
@@ -164,12 +164,12 @@ pub async fn remove_role(pool: &SqlitePool, client_id: &str, role: &str) -> Resu
 ///
 /// # Errors
 /// The database error.
-pub async fn roles(pool: &SqlitePool, client_id: &str) -> Result<Vec<AppRole>, AccessError> {
+pub async fn roles(pool: &PgPool, client_id: &str) -> Result<Vec<AppRole>, AccessError> {
     let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
         "SELECT r.role, r.approval, g.name FROM app_roles r \
          LEFT JOIN app_role_groups rg ON rg.client_id = r.client_id AND rg.role = r.role \
          LEFT JOIN groups g ON g.id = rg.group_id \
-         WHERE r.client_id = ? ORDER BY r.role, g.name",
+         WHERE r.client_id = $1 ORDER BY r.role, g.name",
     )
     .bind(client_id)
     .fetch_all(pool)
@@ -193,16 +193,16 @@ pub async fn roles(pool: &SqlitePool, client_id: &str) -> Result<Vec<AppRole>, A
 /// The roles a person's groups give them in an app, with each role's approval mode and
 /// request status (`None` when there's no request).
 async fn candidates(
-    pool: &SqlitePool,
+    pool: &PgPool,
     user_id: i64,
     client_id: &str,
 ) -> Result<Vec<(String, Approval, Option<String>)>, sqlx::Error> {
     let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
         "SELECT DISTINCT r.role, r.approval, a.status FROM app_roles r \
          JOIN app_role_groups rg ON rg.client_id = r.client_id AND rg.role = r.role \
-         JOIN group_members m ON m.group_id = rg.group_id AND m.user_id = ? \
+         JOIN group_members m ON m.group_id = rg.group_id AND m.user_id = $1 \
          LEFT JOIN app_access a ON a.user_id = m.user_id AND a.client_id = r.client_id AND a.role = r.role \
-         WHERE r.client_id = ? ORDER BY r.role",
+         WHERE r.client_id = $2 ORDER BY r.role",
     )
     .bind(user_id)
     .bind(client_id)
@@ -211,8 +211,8 @@ async fn candidates(
     Ok(rows.into_iter().map(|(r, a, s)| (r, Approval::parse(&a).unwrap_or(Approval::Admin), s)).collect())
 }
 
-async fn declares_roles(pool: &SqlitePool, client_id: &str) -> Result<bool, sqlx::Error> {
-    let n: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM app_roles WHERE client_id = ?")
+async fn declares_roles(pool: &PgPool, client_id: &str) -> Result<bool, sqlx::Error> {
+    let n: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM app_roles WHERE client_id = $1")
         .bind(client_id)
         .fetch_one(pool)
         .await?;
@@ -225,7 +225,7 @@ async fn declares_roles(pool: &SqlitePool, client_id: &str) -> Result<bool, sqlx
 /// # Errors
 /// The database error.
 pub async fn effective_roles(
-    pool: &SqlitePool,
+    pool: &PgPool,
     user_id: i64,
     client_id: &str,
 ) -> Result<Option<Vec<String>>, sqlx::Error> {
@@ -261,7 +261,7 @@ pub enum Decision {
 ///
 /// # Errors
 /// The database error.
-pub async fn decide(pool: &SqlitePool, user_id: i64, client_id: &str) -> Result<Decision, sqlx::Error> {
+pub async fn decide(pool: &PgPool, user_id: i64, client_id: &str) -> Result<Decision, sqlx::Error> {
     if !declares_roles(pool, client_id).await? {
         return Ok(Decision::Open);
     }
@@ -273,7 +273,7 @@ pub async fn decide(pool: &SqlitePool, user_id: i64, client_id: &str) -> Result<
             (Approval::Admin, Some(_)) => pending.push(role),
             (Approval::Admin, None) => {
                 sqlx::query(
-                    "INSERT OR IGNORE INTO app_access (user_id, client_id, role, status, requested_at) VALUES (?, ?, ?, 'pending', ?)",
+                    "INSERT INTO app_access (user_id, client_id, role, status, requested_at) VALUES ($1, $2, $3, 'pending', $4) ON CONFLICT DO NOTHING",
                 )
                 .bind(user_id)
                 .bind(client_id)
@@ -321,11 +321,11 @@ pub struct AccessRow {
 ///
 /// # Errors
 /// The database error.
-pub async fn requests(pool: &SqlitePool, pending_only: bool) -> Result<Vec<AccessRow>, sqlx::Error> {
+pub async fn requests(pool: &PgPool, pending_only: bool) -> Result<Vec<AccessRow>, sqlx::Error> {
     sqlx::query_as::<_, AccessRow>(concat!(
         "SELECT u.login, a.client_id, c.name AS app_name, a.role, a.status, a.requested_at, a.decided_at, a.decided_by ",
         "FROM app_access a JOIN users u ON u.id = a.user_id JOIN clients c ON c.client_id = a.client_id ",
-        "WHERE (? = 0 OR a.status = 'pending') ",
+        "WHERE ($1 = 0 OR a.status = 'pending') ",
         "ORDER BY a.status = 'pending' DESC, a.requested_at DESC LIMIT 500"
     ))
     .bind(i64::from(pending_only))
@@ -340,7 +340,7 @@ pub async fn requests(pool: &SqlitePool, pending_only: bool) -> Result<Vec<Acces
 /// [`AccessError`] for an unknown person, app or role, a role that doesn't need approval,
 /// or the database error.
 pub async fn decide_request(
-    pool: &SqlitePool,
+    pool: &PgPool,
     login: &str,
     client_id: &str,
     role: &str,
@@ -348,10 +348,10 @@ pub async fn decide_request(
     by: &str,
 ) -> Result<(), AccessError> {
     let user: Option<(i64,)> =
-        sqlx::query_as("SELECT id FROM users WHERE login = ?").bind(login).fetch_optional(pool).await?;
+        sqlx::query_as("SELECT id FROM users WHERE login = $1").bind(login).fetch_optional(pool).await?;
     let Some((user_id,)) = user else { return Err(AccessError::NoUser(login.to_owned())) };
     let approval: Option<(String,)> =
-        sqlx::query_as("SELECT approval FROM app_roles WHERE client_id = ? AND role = ?")
+        sqlx::query_as("SELECT approval FROM app_roles WHERE client_id = $1 AND role = $2")
             .bind(client_id)
             .bind(role)
             .fetch_optional(pool)
@@ -365,7 +365,7 @@ pub async fn decide_request(
     }
     let status = if approve { "approved" } else { "denied" };
     sqlx::query(
-        "INSERT INTO app_access (user_id, client_id, role, status, requested_at, decided_at, decided_by) VALUES (?, ?, ?, ?, ?, ?, ?) \
+        "INSERT INTO app_access (user_id, client_id, role, status, requested_at, decided_at, decided_by) VALUES ($1, $2, $3, $4, $5, $6, $7) \
          ON CONFLICT (user_id, client_id, role) DO UPDATE SET status = excluded.status, decided_at = excluded.decided_at, decided_by = excluded.decided_by",
     )
     .bind(user_id)
@@ -386,9 +386,10 @@ mod tests {
     use crate::accounts::{NewUser, Role};
     use crate::{accounts, clients, db, groups};
 
-    async fn setup() -> (tempfile::TempDir, SqlitePool, i64) {
+    async fn setup() -> (tempfile::TempDir, PgPool, i64) {
         let dir = tempfile::tempdir().unwrap();
-        let pool = db::open(&dir.path().join("data")).await.unwrap();
+        let pool =
+            db::open(&dir.path().join("data"), &halite_db::testing::database_url().await).await.unwrap();
         clients::add(
             &pool,
             "halite-cicd",

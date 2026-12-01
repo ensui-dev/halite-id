@@ -2,7 +2,7 @@
 //! an admin; confidential clients get a secret shown once (stored as a hash).
 
 use halite_auth::token;
-use sqlx::SqlitePool;
+use sqlx::PgPool;
 
 use crate::accounts::unix_now;
 
@@ -119,7 +119,7 @@ fn check(client_id: &str, name: &str, redirects: &[String]) -> Result<(), Client
 /// # Errors
 /// [`ClientError::Invalid`] or [`ClientError::Exists`].
 pub async fn add(
-    pool: &SqlitePool,
+    pool: &PgPool,
     client_id: &str,
     name: &str,
     kind: Kind,
@@ -129,7 +129,7 @@ pub async fn add(
     check(client_id, name, redirects)?;
     let secret = (kind == Kind::Confidential).then(|| token::new_token("hcs_"));
     let inserted = sqlx::query(
-        "INSERT INTO clients (client_id, name, kind, secret_hash, redirect_uris, first_party, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO clients (client_id, name, kind, secret_hash, redirect_uris, first_party, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(client_id)
     .bind(name.trim())
@@ -153,9 +153,9 @@ pub async fn add(
 ///
 /// # Errors
 /// [`ClientError::NotFound`] (or not confidential) or the database error.
-pub async fn new_secret(pool: &SqlitePool, client_id: &str) -> Result<String, ClientError> {
+pub async fn new_secret(pool: &PgPool, client_id: &str) -> Result<String, ClientError> {
     let secret = token::new_token("hcs_");
-    let r = sqlx::query("UPDATE clients SET secret_hash = ? WHERE client_id = ? AND kind = 'confidential'")
+    let r = sqlx::query("UPDATE clients SET secret_hash = $1 WHERE client_id = $2 AND kind = 'confidential'")
         .bind(token::hash(&secret))
         .bind(client_id)
         .execute(pool)
@@ -172,8 +172,8 @@ pub async fn new_secret(pool: &SqlitePool, client_id: &str) -> Result<String, Cl
 ///
 /// # Errors
 /// The database error.
-pub async fn remove(pool: &SqlitePool, client_id: &str) -> Result<bool, ClientError> {
-    Ok(sqlx::query("DELETE FROM clients WHERE client_id = ?")
+pub async fn remove(pool: &PgPool, client_id: &str) -> Result<bool, ClientError> {
+    Ok(sqlx::query("DELETE FROM clients WHERE client_id = $1")
         .bind(client_id)
         .execute(pool)
         .await?
@@ -198,9 +198,9 @@ fn from_row((client_id, name, kind, uris, first_party, disabled_at): Row) -> Cli
 ///
 /// # Errors
 /// The database error.
-pub async fn find(pool: &SqlitePool, client_id: &str) -> Result<Option<Client>, ClientError> {
+pub async fn find(pool: &PgPool, client_id: &str) -> Result<Option<Client>, ClientError> {
     let row: Option<Row> =
-        sqlx::query_as("SELECT client_id, name, kind, redirect_uris, first_party, disabled_at FROM clients WHERE client_id = ?")
+        sqlx::query_as("SELECT client_id, name, kind, redirect_uris, first_party, disabled_at FROM clients WHERE client_id = $1")
             .bind(client_id)
             .fetch_optional(pool)
             .await?;
@@ -211,7 +211,7 @@ pub async fn find(pool: &SqlitePool, client_id: &str) -> Result<Option<Client>, 
 ///
 /// # Errors
 /// The database error.
-pub async fn list(pool: &SqlitePool) -> Result<Vec<Client>, ClientError> {
+pub async fn list(pool: &PgPool) -> Result<Vec<Client>, ClientError> {
     let rows: Vec<Row> =
         sqlx::query_as("SELECT client_id, name, kind, redirect_uris, first_party, disabled_at FROM clients ORDER BY client_id")
             .fetch_all(pool)
@@ -224,9 +224,9 @@ pub async fn list(pool: &SqlitePool) -> Result<Vec<Client>, ClientError> {
 ///
 /// # Errors
 /// The database error.
-pub async fn authenticate(pool: &SqlitePool, client_id: &str, secret: &str) -> Result<bool, ClientError> {
+pub async fn authenticate(pool: &PgPool, client_id: &str, secret: &str) -> Result<bool, ClientError> {
     let row: Option<(Option<String>,)> = sqlx::query_as(
-        "SELECT secret_hash FROM clients WHERE client_id = ? AND kind = 'confidential' AND disabled_at IS NULL",
+        "SELECT secret_hash FROM clients WHERE client_id = $1 AND kind = 'confidential' AND disabled_at IS NULL",
     )
     .bind(client_id)
     .fetch_optional(pool)

@@ -25,8 +25,13 @@
 //!   `app roles <client>`. An app with no roles is open to every signed-in user.
 //! - `halite-id access list [--pending]`, `access approve|deny <login> <client> <role>`
 //!
+//! Moving to PostgreSQL (once, see the migrate module):
+//! - `halite-id migrate-from-sqlite <halite.db>`: copy an installation's old SQLite
+//!   database into the configured, new and empty PostgreSQL database (Halite ID stopped;
+//!   the SQLite file isn't changed)
+//!
 //! Backups (see the backup module):
-//! - `halite-id backup [--to DIR] [--keep N]`: a consistent copy of the database and
+//! - `halite-id backup [--to DIR] [--keep N]`: a dump of the database and
 //!   secret.key under DIR (default `<data_dir>/backups`), keeping the newest N (default 14);
 //!   safe while serving
 //! - `halite-id restore <backup>`: verify, then restore (Halite ID stopped; replaced files
@@ -81,6 +86,7 @@ enum AdminAction {
     AccessDecide { login: String, client: String, role: String, approve: bool },
     Backup { to: Option<PathBuf>, keep: usize },
     Restore(PathBuf),
+    MigrateFromSqlite(PathBuf),
 }
 
 /// `backup`'s `--to DIR` and `--keep N` (1–1000, default 14), in any order.
@@ -198,6 +204,9 @@ fn admin_action(args: &[String]) -> Option<AdminAction> {
         [c, r, client] if c == "app" && r == "roles" => AdminAction::AppRoles(s(client)),
         [c, rest @ ..] if c == "backup" => return backup_options(rest),
         [c, from] if c == "restore" && !from.starts_with("--") => AdminAction::Restore(PathBuf::from(from)),
+        [c, from] if c == "migrate-from-sqlite" && !from.starts_with("--") => {
+            AdminAction::MigrateFromSqlite(PathBuf::from(from))
+        }
         [c, a] if c == "access" && a == "list" => AdminAction::AccessList { pending: false },
         [c, a, flag] if c == "access" && a == "list" && flag == "--pending" => {
             AdminAction::AccessList { pending: true }
@@ -260,7 +269,8 @@ fn usage() -> String {
          {0} app role set <client> <role> [--group G…] [--approval auto|admin] [--config PATH]\n       \
          {0} app role remove <client> <role> [--config PATH]\n       {0} app roles <client> [--config PATH]\n       \
          {0} access list [--pending] [--config PATH]\n       {0} access approve|deny <login> <client> <role> [--config PATH]\n       \
-         {0} backup [--to DIR] [--keep N] [--config PATH]\n       {0} restore <backup dir> [--config PATH]\n\
+         {0} backup [--to DIR] [--keep N] [--config PATH]\n       {0} restore <backup dir> [--config PATH]\n       \
+         {0} migrate-from-sqlite <halite.db> [--config PATH]\n\
          (default config {1})",
         ABOUT.name,
         config::DEFAULT_PATH
@@ -321,12 +331,12 @@ async fn serve(config: Config) -> Result<(), String> {
     }
     // Held while serving, so a restore can't replace the database underneath.
     let _lock = halite_id::backup::lock(&config.data_dir).map_err(|e| match e {
-        halite_id::backup::BackupError::Running(p) => {
-            format!("another halite-id is already serving this data directory (it holds {})", p.display())
+        halite_id::backup::LockError::Running { path, .. } => {
+            format!("another halite-id is already serving this data directory (it holds {})", path.display())
         }
-        other => other.to_string(),
+        other @ halite_id::backup::LockError::Io { .. } => other.to_string(),
     })?;
-    let pool = db::open(&config.data_dir).await.map_err(|e| e.to_string())?;
+    let pool = db::open(&config.data_dir, &config.database_url).await.map_err(|e| e.to_string())?;
     let listener = tokio::net::TcpListener::bind(config.web.listen)
         .await
         .map_err(|e| format!("cannot listen on {}: {e}", config.web.listen))?;
@@ -354,7 +364,7 @@ fn wrong_user(data_dir: &Path) -> Option<String> {
     })
 }
 
-async fn audit_cli(pool: &sqlx::SqlitePool, action: &str, target: &str, detail: Option<&str>) {
+async fn audit_cli(pool: &sqlx::PgPool, action: &str, target: &str, detail: Option<&str>) {
     let actor = halite_audit::cli_actor();
     halite_audit::record(
         pool,
@@ -363,7 +373,7 @@ async fn audit_cli(pool: &sqlx::SqlitePool, action: &str, target: &str, detail: 
     .await;
 }
 
-async fn user_admin(pool: &sqlx::SqlitePool, config: &Config, action: AdminAction) -> Result<(), String> {
+async fn user_admin(pool: &sqlx::PgPool, config: &Config, action: AdminAction) -> Result<(), String> {
     let link = |token: &str| format!("{}/setup/{token}", config.web.public_url);
     let hours = accounts::SETUP_LIFETIME.as_secs() / 3600;
     match action {
@@ -437,7 +447,7 @@ async fn user_admin(pool: &sqlx::SqlitePool, config: &Config, action: AdminActio
     Ok(())
 }
 
-async fn group_admin(pool: &sqlx::SqlitePool, action: AdminAction) -> Result<(), String> {
+async fn group_admin(pool: &sqlx::PgPool, action: AdminAction) -> Result<(), String> {
     let e = |x: groups::GroupError| x.to_string();
     match action {
         AdminAction::GroupAdd { name, description } => {
@@ -484,7 +494,7 @@ async fn group_admin(pool: &sqlx::SqlitePool, action: AdminAction) -> Result<(),
     Ok(())
 }
 
-async fn client_admin(pool: &sqlx::SqlitePool, action: AdminAction) -> Result<(), String> {
+async fn client_admin(pool: &sqlx::PgPool, action: AdminAction) -> Result<(), String> {
     use halite_id::clients::{self, Kind};
     let e = |x: clients::ClientError| x.to_string();
     match action {
@@ -530,7 +540,7 @@ async fn client_admin(pool: &sqlx::SqlitePool, action: AdminAction) -> Result<()
     Ok(())
 }
 
-async fn access_admin(pool: &sqlx::SqlitePool, action: AdminAction) -> Result<(), String> {
+async fn access_admin(pool: &sqlx::PgPool, action: AdminAction) -> Result<(), String> {
     let e = |e: halite_id::access::AccessError| e.to_string();
     match action {
         AdminAction::AppRoleSet { client, role, groups, approval } => {
@@ -591,21 +601,35 @@ async fn access_admin(pool: &sqlx::SqlitePool, action: AdminAction) -> Result<()
     Ok(())
 }
 
+async fn migrate_command(config: &Config, from: &Path) -> Result<(), String> {
+    let counts = halite_id::migrate::from_sqlite(config, from).await?;
+    let pool = db::open(&config.data_dir, &config.database_url).await.map_err(|e| e.to_string())?;
+    audit_cli(&pool, "db.migrate_from_sqlite", &from.display().to_string(), None).await;
+    pool.close().await;
+    println!("Copied {} into the PostgreSQL database:", from.display());
+    for (table, rows) in counts {
+        println!("  {table}: {rows}");
+    }
+    println!(
+        "{} is unchanged (keep it until the new database has run for a while).\nStart Halite ID again: systemctl start halite-id",
+        from.display()
+    );
+    Ok(())
+}
+
 async fn restore_command(config: &Config, from: &Path) -> Result<(), String> {
-    let aside = halite_id::backup::restore(from, &config.data_dir).await.map_err(|e| e.to_string())?;
-    let pool = db::open(&config.data_dir).await.map_err(|e| e.to_string())?;
+    let aside = halite_id::backup::restore(config, from).map_err(|e| e.to_string())?;
+    let pool = db::open(&config.data_dir, &config.database_url).await.map_err(|e| e.to_string())?;
     audit_cli(&pool, "backup.restore", &from.display().to_string(), None).await;
     pool.close().await;
     println!("Restored {} into {}.", from.display(), config.data_dir.display());
-    if let Some(a) = aside {
-        println!("The files it replaced are in {}.", a.display());
-    }
+    println!("The database and files it replaced are in {}.", aside.display());
     println!("Start Halite ID again: systemctl start halite-id");
     Ok(())
 }
 
 async fn run_admin(config: &Config, action: AdminAction) -> Result<(), String> {
-    let pool = db::open(&config.data_dir).await.map_err(|e| e.to_string())?;
+    let pool = db::open(&config.data_dir, &config.database_url).await.map_err(|e| e.to_string())?;
     let result = match action {
         a @ (AdminAction::UserAdd { .. }
         | AdminAction::UserReset(_)
@@ -647,9 +671,7 @@ async fn run_admin(config: &Config, action: AdminAction) -> Result<(), String> {
         }
         AdminAction::Backup { to, keep } => {
             let into = to.unwrap_or_else(|| config.data_dir.join("backups"));
-            let done = halite_id::backup::create(&pool, &config.data_dir, &into, keep)
-                .await
-                .map_err(|e| e.to_string())?;
+            let done = halite_id::backup::create(config, &into, keep).map_err(|e| e.to_string())?;
             audit_cli(&pool, "backup.create", &done.display().to_string(), None).await;
             println!(
                 "Backup written to {} (keeping the newest {keep}). Copy it off this server too, encrypted: it holds secret.key.",
@@ -657,7 +679,9 @@ async fn run_admin(config: &Config, action: AdminAction) -> Result<(), String> {
             );
             Ok(())
         }
-        AdminAction::Restore(_) => unreachable!("restores run without an open database"),
+        AdminAction::Restore(_) | AdminAction::MigrateFromSqlite(_) => {
+            unreachable!("restores and migrations run without an open database")
+        }
         a @ (AdminAction::AppRoleSet { .. }
         | AdminAction::AppRoleRemove { .. }
         | AdminAction::AppRoles(_)
@@ -691,6 +715,7 @@ fn admin(path: &Path, action: AdminAction) -> ExitCode {
                 match action {
                     // A restore replaces the database: it mustn't be opened first.
                     AdminAction::Restore(from) => restore_command(&config, &from).await,
+                    AdminAction::MigrateFromSqlite(from) => migrate_command(&config, &from).await,
                     other => run_admin(&config, other).await,
                 }
             })
@@ -766,6 +791,10 @@ mod tests {
             Some(AdminAction::Restore(PathBuf::from("/b/20261129T030000Z")))
         );
         assert_eq!(a("restore"), None);
+        assert_eq!(
+            a("migrate-from-sqlite /var/lib/halite-id/halite.db"),
+            Some(AdminAction::MigrateFromSqlite(PathBuf::from("/var/lib/halite-id/halite.db")))
+        );
     }
 
     #[test]
