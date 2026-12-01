@@ -25,6 +25,12 @@
 //!   `app roles <client>`. An app with no roles is open to every signed-in user.
 //! - `halite-id access list [--pending]`, `access approve|deny <login> <client> <role>`
 //!
+//! The database (installed by install-id.sh, run as root):
+//! - `halite-id migrate`: apply pending migrations and exit
+//! - `halite-id db-setup-sql`, `db-protect-sql`: the SQL the PostgreSQL superuser runs
+//!   before and after migrations (roles, database, the audit log out of Halite ID's reach;
+//!   see `halite_db::roles`)
+//!
 //! Moving to PostgreSQL (once, see the migrate module):
 //! - `halite-id migrate-from-sqlite <halite.db>`: copy an installation's old SQLite
 //!   database into the configured, new and empty PostgreSQL database (Halite ID stopped;
@@ -34,7 +40,8 @@
 //! - `halite-id backup [--to DIR] [--keep N]`: a dump of the database and
 //!   secret.key under DIR (default `<data_dir>/backups`), keeping the newest N (default 14);
 //!   safe while serving
-//! - `halite-id restore <backup>`: verify, then restore (Halite ID stopped; replaced files
+//! - `halite-id restore <backup>`: verify, then restore, as root for the installed
+//!   (protected) database (Halite ID stopped; replaced files
 //!   are kept in `<data_dir>/pre-restore-<time>/`)
 
 use std::path::{Path, PathBuf};
@@ -56,6 +63,7 @@ enum Command {
     Check { config: PathBuf },
     Serve { config: PathBuf },
     Admin { config: PathBuf, action: AdminAction },
+    DbSql { protect: bool },
     Usage,
 }
 
@@ -87,6 +95,7 @@ enum AdminAction {
     Backup { to: Option<PathBuf>, keep: usize },
     Restore(PathBuf),
     MigrateFromSqlite(PathBuf),
+    Migrate,
 }
 
 /// `backup`'s `--to DIR` and `--keep N` (1–1000, default 14), in any order.
@@ -204,6 +213,7 @@ fn admin_action(args: &[String]) -> Option<AdminAction> {
         [c, r, client] if c == "app" && r == "roles" => AdminAction::AppRoles(s(client)),
         [c, rest @ ..] if c == "backup" => return backup_options(rest),
         [c, from] if c == "restore" && !from.starts_with("--") => AdminAction::Restore(PathBuf::from(from)),
+        [c] if c == "migrate" => AdminAction::Migrate,
         [c, from] if c == "migrate-from-sqlite" && !from.starts_with("--") => {
             AdminAction::MigrateFromSqlite(PathBuf::from(from))
         }
@@ -235,6 +245,9 @@ fn parse(args: &[String]) -> Command {
     };
     match args {
         [flag] if flag == "--version" || flag == "-V" => Command::Version,
+        [cmd] if cmd == "db-setup-sql" || cmd == "db-protect-sql" => {
+            Command::DbSql { protect: cmd == "db-protect-sql" }
+        }
         [cmd, rest @ ..] if cmd == "check" => {
             config(rest).map_or(Command::Usage, |config| Command::Check { config })
         }
@@ -270,7 +283,8 @@ fn usage() -> String {
          {0} app role remove <client> <role> [--config PATH]\n       {0} app roles <client> [--config PATH]\n       \
          {0} access list [--pending] [--config PATH]\n       {0} access approve|deny <login> <client> <role> [--config PATH]\n       \
          {0} backup [--to DIR] [--keep N] [--config PATH]\n       {0} restore <backup dir> [--config PATH]\n       \
-         {0} migrate-from-sqlite <halite.db> [--config PATH]\n\
+         {0} migrate-from-sqlite <halite.db> [--config PATH]\n       {0} migrate [--config PATH]\n       \
+         {0} db-setup-sql|db-protect-sql   (for the PostgreSQL superuser, see install-id.sh)\n\
          (default config {1})",
         ABOUT.name,
         config::DEFAULT_PATH
@@ -618,12 +632,40 @@ async fn migrate_command(config: &Config, from: &Path) -> Result<(), String> {
 }
 
 async fn restore_command(config: &Config, from: &Path) -> Result<(), String> {
-    let aside = halite_id::backup::restore(config, from).map_err(|e| e.to_string())?;
-    let pool = db::open(&config.data_dir, &config.database_url).await.map_err(|e| e.to_string())?;
-    audit_cli(&pool, "backup.restore", &from.display().to_string(), None).await;
-    pool.close().await;
+    // The installed database is protected (the audit log is out of Halite ID's reach): only
+    // PostgreSQL's superuser replaces it, so root restores through runuser and records the
+    // restore in the same transaction.
+    let aside = if rustix::process::geteuid().is_root() {
+        if config.database_url != config::DEFAULT_DATABASE_URL {
+            return Err("as root, only the local database the installer set up can be restored; \
+                        for another database_url run restore as the service user"
+                .into());
+        }
+        let now = halite_id::accounts::unix_now();
+        let note = format!(
+            "INSERT INTO audit_log (at, actor, action, target, outcome) VALUES ({now}, {}, 'backup.restore', {}, 'ok');",
+            halite_db::roles::literal(&halite_audit::cli_actor()),
+            halite_db::roles::literal(&from.display().to_string())
+        );
+        halite_id::backup::restore(config, from, Some((halite_db::backup::Admin::Peer, Some(&note))))
+            .map_err(|e| e.to_string())?
+    } else {
+        let aside = halite_id::backup::restore(config, from, None).map_err(|e| e.to_string())?;
+        let pool = db::open(&config.data_dir, &config.database_url).await.map_err(|e| e.to_string())?;
+        audit_cli(&pool, "backup.restore", &from.display().to_string(), None).await;
+        pool.close().await;
+        aside
+    };
     println!("Restored {} into {}.", from.display(), config.data_dir.display());
-    println!("The database and files it replaced are in {}.", aside.display());
+    println!(
+        "The database and files it replaced are in {} (restore that to go back).",
+        aside.aside.display()
+    );
+    if let Some(kept) = &aside.kept_database {
+        println!(
+            "The previous database is kept as {kept}; drop it once all is well: sudo -u postgres dropdb {kept}"
+        );
+    }
     println!("Start Halite ID again: systemctl start halite-id");
     Ok(())
 }
@@ -670,6 +712,8 @@ async fn run_admin(config: &Config, action: AdminAction) -> Result<(), String> {
             Ok(())
         }
         AdminAction::Backup { to, keep } => {
+            // secret.key exists once Halite ID has served; before that a backup creates it.
+            halite_id::secrets::Sealer::load_or_create(&config.data_dir).map_err(|e| e.to_string())?;
             let into = to.unwrap_or_else(|| config.data_dir.join("backups"));
             let done = halite_id::backup::create(config, &into, keep).map_err(|e| e.to_string())?;
             audit_cli(&pool, "backup.create", &done.display().to_string(), None).await;
@@ -677,6 +721,10 @@ async fn run_admin(config: &Config, action: AdminAction) -> Result<(), String> {
                 "Backup written to {} (keeping the newest {keep}). Copy it off this server too, encrypted: it holds secret.key.",
                 done.display()
             );
+            Ok(())
+        }
+        AdminAction::Migrate => {
+            println!("The database is up to date.");
             Ok(())
         }
         AdminAction::Restore(_) | AdminAction::MigrateFromSqlite(_) => {
@@ -702,7 +750,10 @@ fn admin(path: &Path, action: AdminAction) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if let Some(problem) = wrong_user(&config.data_dir) {
+    // A restore of the protected database runs as root (it goes through PostgreSQL's
+    // superuser and gives the files it writes to the service's user).
+    let root_restore = matches!(action, AdminAction::Restore(_)) && rustix::process::geteuid().is_root();
+    if let Some(problem) = (!root_restore).then(|| wrong_user(&config.data_dir)).flatten() {
         eprintln!("{problem}");
         return ExitCode::FAILURE;
     }
@@ -766,6 +817,11 @@ fn main() -> ExitCode {
             }
         }
         Command::Admin { config, action } => admin(&config, action),
+        Command::DbSql { protect } => {
+            let roles = halite_id::backup::ROLES;
+            print!("{}", if protect { roles.protect_script() } else { roles.setup_sql() });
+            ExitCode::SUCCESS
+        }
         Command::Usage => {
             eprintln!("{}", usage());
             ExitCode::from(2)
@@ -791,6 +847,7 @@ mod tests {
             Some(AdminAction::Restore(PathBuf::from("/b/20261129T030000Z")))
         );
         assert_eq!(a("restore"), None);
+        assert_eq!(a("migrate"), Some(AdminAction::Migrate));
         assert_eq!(
             a("migrate-from-sqlite /var/lib/halite-id/halite.db"),
             Some(AdminAction::MigrateFromSqlite(PathBuf::from("/var/lib/halite-id/halite.db")))

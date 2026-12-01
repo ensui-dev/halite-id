@@ -73,23 +73,21 @@ fi
 chgrp -R "$user" /etc/halite-id
 chmod -R g-w,o-rwx /etc/halite-id
 
-# PostgreSQL: the role and the database for the default database_url (peer authentication
-# over the local socket: the system user is the role, no password).
+# PostgreSQL, for the default database_url (peer authentication over the local socket: the
+# system user is the role, no password). The audit log is kept out of Halite ID's own
+# reach: halite_id_owner owns the database, its schema and the audit log, and Halite ID may
+# only read and add entries there (halite-id db-setup-sql shows the SQL).
 default_url="postgres:///halite_id?host=/run/postgresql"
 db_url=$(sed -n 's/^database_url *= *"\(.*\)".*/\1/p' "$config" | tail -1)
+protected=0
 if [ "${db_url:-$default_url}" = "$default_url" ]; then
   { command -v psql >/dev/null 2>&1 && id -u postgres >/dev/null 2>&1; } \
     || die "PostgreSQL isn't installed: install it first (Debian: apt install postgresql), then run this script again"
   if [ -d /run/systemd/system ]; then systemctl start postgresql; fi
-  pg() { (cd / && runuser -u postgres -- psql -X -q -t -A -v ON_ERROR_STOP=1 -c "$1"); }
-  if [ "$(pg "SELECT 1 FROM pg_roles WHERE rolname = '$user'")" != 1 ]; then
-    pg "CREATE ROLE \"$user\" LOGIN"
-    say "created the PostgreSQL role $user"
-  fi
-  if [ "$(pg "SELECT 1 FROM pg_database WHERE datname = 'halite_id'")" != 1 ]; then
-    pg "CREATE DATABASE halite_id OWNER \"$user\""
-    say "created the PostgreSQL database halite_id"
-  fi
+  as_superuser() { (cd / && runuser -u postgres -- psql -X -q -v ON_ERROR_STOP=1 -d postgres); }
+  /usr/local/bin/halite-id db-setup-sql | as_superuser >/dev/null
+  say "PostgreSQL: the halite-id and halite_id_owner roles and the halite_id database are ready"
+  protected=1
 else
   say "database_url is set in $config: using that database as configured (create it beforehand)"
 fi
@@ -128,6 +126,14 @@ if [ -f "$old_db" ]; then
   say "moved; the old database is kept as $old_db.pre-postgres (delete it once all is well)"
 fi
 
+# Migrations before the service (re)starts, then the audit log goes to its owner. (After
+# the SQLite move above: the move writes the audit log's id sequence.)
+as_service migrate --config "$config"
+if [ "$protected" = 1 ]; then
+  /usr/local/bin/halite-id db-protect-sql | as_superuser >/dev/null
+  say "PostgreSQL: the audit log belongs to halite_id_owner (Halite ID can only add entries)"
+fi
+
 # The first admin before the service starts, so their setup link is printed here.
 if [ -n "$admin" ]; then
   as_service user add "$admin" --email "$email" --name "$name" --admin --config "$config"
@@ -147,5 +153,6 @@ fi
 say ""
 say "Admin commands run as the service user, e.g.:"
 say "  sudo -u $user halite-id client add halite-cicd --name \"Halite CI/CD\" --redirect https://<cicd>/auth/callback --first-party --config $config"
+say "Restore a backup as root: sudo halite-id restore <backup dir> --config $config"
 say "Backups run daily into /var/lib/halite-id/backups; copy them off this server too, encrypted"
 say "(each holds secret.key)."

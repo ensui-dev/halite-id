@@ -25,8 +25,11 @@ pub struct Config {
     pub web: WebConfig,
 }
 
+/// The database the installer sets up: the local server's socket, peer authentication.
+pub const DEFAULT_DATABASE_URL: &str = "postgres:///halite_id?host=/run/postgresql";
+
 fn default_database_url() -> String {
-    "postgres:///halite_id?host=/run/postgresql".to_owned()
+    DEFAULT_DATABASE_URL.to_owned()
 }
 
 fn default_data_dir() -> PathBuf {

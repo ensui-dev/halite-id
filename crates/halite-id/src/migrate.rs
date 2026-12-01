@@ -61,6 +61,17 @@ pub async fn from_sqlite(config: &Config, sqlite: &Path) -> Result<Vec<(String, 
     // The schema's own installation time gives way to the old installation's.
     sqlx::query("DELETE FROM settings").execute(&pool).await.map_err(|e| e.to_string())?;
     let counts = halite_db::sqlite_import::import(sqlite, &pool, &TABLES).await.map_err(|e| e.to_string());
+    if counts.is_ok() {
+        // From a release before the owner role (v0.1.0, production today) nobody is the
+        // owner yet: as the owner migration did, the oldest active admin becomes it.
+        sqlx::query(
+            "UPDATE users SET is_owner = true WHERE NOT EXISTS (SELECT 1 FROM users WHERE is_owner) AND id = \
+             (SELECT id FROM users WHERE role = 'admin' AND disabled_at IS NULL ORDER BY created_at, id LIMIT 1)",
+        )
+        .execute(&pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    }
     if counts.is_err() {
         let _ = sqlx::query(
             "INSERT INTO settings (key, value) VALUES ('created_at', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')) ON CONFLICT DO NOTHING",

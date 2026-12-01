@@ -5,6 +5,38 @@ use halite_id::{accounts, db, migrate};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 #[tokio::test]
+async fn an_installation_from_before_the_owner_role_gets_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("halite.db");
+    let lite = SqlitePoolOptions::new()
+        .connect_with(SqliteConnectOptions::new().filename(&file).create_if_missing(true))
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("fixtures/sqlite-schema.sql")).execute(&lite).await.unwrap();
+    // v0.1.0 had no owner column.
+    sqlx::raw_sql(
+        "DROP INDEX users_one_owner; ALTER TABLE users DROP COLUMN is_owner;
+         INSERT INTO users (login, display_name, email, role, created_at, disabled_at) VALUES
+           ('gone', 'Gone', 'g@example.net', 'admin', 50, 60), ('ensui', 'Ensui', 'e@example.net', 'admin', 100, NULL),
+           ('rui', 'Rui', 'r@example.net', 'admin', 101, NULL);",
+    )
+    .execute(&lite)
+    .await
+    .unwrap();
+    lite.close().await;
+    let mut config =
+        Config::parse("[web]\nlisten = \"127.0.0.1:8081\"\npublic_url = \"https://id.example.net\"\n")
+            .unwrap();
+    config.data_dir = dir.path().join("data");
+    config.database_url = halite_db::testing::database_url().await;
+    migrate::from_sqlite(&config, &file).await.unwrap();
+    let pool = db::open(&config.data_dir, &config.database_url).await.unwrap();
+    let owners: Vec<String> =
+        accounts::list(&pool).await.unwrap().into_iter().filter(|u| u.owner).map(|u| u.login).collect();
+    assert_eq!(owners, ["ensui"], "the oldest active admin");
+}
+
+#[tokio::test]
 async fn an_old_installation_moves_across_with_everything() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("halite.db");

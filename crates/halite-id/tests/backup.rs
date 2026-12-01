@@ -31,11 +31,14 @@ async fn a_backup_restores_the_database_and_secret_key() {
     let serving = backup::lock(&config.data_dir).unwrap();
     let made = backup::create(&config, &dir.path().join("backups"), 14).unwrap();
     backup::verify(&config, &made).unwrap();
-    assert!(matches!(backup::restore(&config, &made), Err(BackupError::Lock(LockError::Running { .. }))));
+    assert!(matches!(
+        backup::restore(&config, &made, None),
+        Err(BackupError::Lock(LockError::Running { .. }))
+    ));
     drop(serving);
 
     let fresh = config_at(&dir.path().join("new-server")).await;
-    backup::restore(&fresh, &made).unwrap();
+    backup::restore(&fresh, &made, None).unwrap();
     let restored = db::open(&fresh.data_dir, &fresh.database_url).await.unwrap();
     assert_eq!(accounts::find(&restored, "mario-f").await.unwrap().login, "mario-f");
     assert_eq!(
@@ -47,7 +50,7 @@ async fn a_backup_restores_the_database_and_secret_key() {
     let other = NewUser { email: "later@example.net", ..user("later") };
     accounts::add(&pool, &other).await.unwrap();
     pool.close().await;
-    let aside = backup::restore(&config, &made).unwrap();
+    let aside = backup::restore(&config, &made, None).unwrap().aside;
     assert!(aside.join("database.dump").is_file() && aside.join("secret.key").is_file());
     let back = db::open(&config.data_dir, &config.database_url).await.unwrap();
     assert!(accounts::find(&back, "later").await.is_err(), "the state from the backup");
