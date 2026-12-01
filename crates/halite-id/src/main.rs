@@ -384,7 +384,7 @@ async fn user_admin(pool: &sqlx::SqlitePool, config: &Config, action: AdminActio
             let token = accounts::reset(pool, &login).await.map_err(|x| x.to_string())?;
             audit_cli(pool, "user.reset", &login, None).await;
             println!(
-                "{login}'s password and two-factor were cleared and their sessions ended. New setup link, valid {hours} hour(s):\n\n  {}\n",
+                "{login}'s password, authenticator, passkeys and recovery codes were cleared, their sessions ended and apps' tokens for them revoked. New setup link, valid {hours} hour(s):\n\n  {}\n",
                 link(&token)
             );
         }
