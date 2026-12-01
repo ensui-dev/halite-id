@@ -1,6 +1,12 @@
 -- Halite ID on PostgreSQL (decision D38). The schema the SQLite migrations 0001-0013 had
 -- built, in one step; an existing installation copies its data across once with
 -- `halite-id migrate-from-sqlite`. Times are Unix seconds (UTC).
+--
+-- The audit log (0002_audit.sql, identical to halite-audit's schema) belongs to
+-- halite_id_owner once installed: halite-id may only read and insert there, so a later
+-- migration can't change it. Its guard (trigger function and triggers) is rebuilt from
+-- halite-audit's GUARD by `halite-id db-protect-sql`, run by the superuser; a change to its
+-- columns needs a step there too, not a migration here.
 
 -- Key-value settings (installation time, ...).
 CREATE TABLE settings (
