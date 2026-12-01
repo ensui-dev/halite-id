@@ -262,8 +262,10 @@ pub async fn update_profile(
     }
 }
 
-/// Clears a user's password and two-factor, ends their sessions, and returns a new
-/// setup token (also re-enables them).
+/// Clears a user's password and every second factor (authenticator, passkeys and security
+/// keys, recovery codes), ends their sessions, revokes the tokens apps hold for them, and
+/// returns a new setup token (also re-enables them). A reset is for a lost or compromised
+/// device or account, so nothing from before it keeps working.
 ///
 /// # Errors
 /// [`AccountError::NotFound`].
@@ -274,7 +276,19 @@ pub async fn reset(pool: &SqlitePool, login: &str) -> Result<String, AccountErro
         .bind(user.id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("DELETE FROM sessions WHERE user_id = ?").bind(user.id).execute(&mut *tx).await?;
+    for statement in [
+        "DELETE FROM sessions WHERE user_id = ?",
+        "DELETE FROM passkeys WHERE user_id = ?",
+        "DELETE FROM recovery_codes WHERE user_id = ?",
+    ] {
+        sqlx::query(statement).bind(user.id).execute(&mut *tx).await?;
+    }
+    for statement in [
+        "UPDATE access_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+        "UPDATE refresh_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+    ] {
+        sqlx::query(statement).bind(now()).bind(user.id).execute(&mut *tx).await?;
+    }
     tx.commit().await?;
     setup_link(pool, login).await
 }

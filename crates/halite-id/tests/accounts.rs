@@ -110,3 +110,52 @@ fn the_audit_migration_is_the_shared_schema() {
         "keep migrations/0003_audit.sql identical to halite-audit's schema"
     );
 }
+
+#[tokio::test]
+async fn a_reset_leaves_nothing_from_before_working() {
+    // A reset is for a lost or compromised device or account: passkeys, recovery codes,
+    // sessions and the tokens apps hold must all stop working, not just the password.
+    let (_d, pool) = pool().await;
+    accounts::add(&pool, &user("mario-f", "mario@example.net")).await.unwrap();
+    let id = accounts::find(&pool, "mario-f").await.unwrap().id;
+    for (sql, binds) in [
+        (
+            "INSERT INTO clients (client_id, name, kind, redirect_uris, created_at) VALUES ('app', 'App', 'public', '[]', 0)",
+            0,
+        ),
+        (
+            "INSERT INTO passkeys (user_id, credential_id, alg, public_key, name, created_at) VALUES (?, x'01', -7, x'02', 'phone', 0)",
+            1,
+        ),
+        ("INSERT INTO recovery_codes (user_id, code_hash, created_at) VALUES (?, 'h', 0)", 1),
+        (
+            "INSERT INTO access_tokens (token_hash, family, client_id, user_id, scope, expires_at) VALUES ('a', 'f', 'app', ?, 'openid', 9999999999)",
+            1,
+        ),
+        (
+            "INSERT INTO refresh_tokens (token_hash, family, client_id, user_id, scope, auth_time, created_at, expires_at) VALUES ('r', 'f', 'app', ?, 'openid', 0, 0, 9999999999)",
+            1,
+        ),
+    ] {
+        let q = sqlx::query(sql);
+        let q = if binds == 1 { q.bind(id) } else { q };
+        q.execute(&pool).await.unwrap();
+    }
+    accounts::reset(&pool, "mario-f").await.unwrap();
+    let count = |sql: &'static str| {
+        let pool = pool.clone();
+        async move { sqlx::query_as::<_, (i64,)>(sql).bind(id).fetch_one(&pool).await.unwrap().0 }
+    };
+    assert_eq!(count("SELECT count(*) FROM passkeys WHERE user_id = ?").await, 0, "passkeys");
+    assert_eq!(count("SELECT count(*) FROM recovery_codes WHERE user_id = ?").await, 0, "recovery codes");
+    assert_eq!(
+        count("SELECT count(*) FROM access_tokens WHERE user_id = ? AND revoked_at IS NULL").await,
+        0,
+        "access tokens"
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM refresh_tokens WHERE user_id = ? AND revoked_at IS NULL").await,
+        0,
+        "refresh tokens"
+    );
+}

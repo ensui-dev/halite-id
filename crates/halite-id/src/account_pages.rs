@@ -625,7 +625,7 @@ async fn users_body(state: &AppState, session: &Session, message: Option<(Tone, 
                             }
                         }
                         form method="post" action=(format!("/users/{}/reset", u.login))
-                            hx-confirm=(format!("Reset {}? Their password and authenticator are cleared, they're signed out, and they get a new setup link.", u.login)) {
+                            hx-confirm=(format!("Reset {}? Their password, authenticator, passkeys and recovery codes are cleared, they're signed out everywhere, and they get a new setup link.", u.login)) {
                             input type="hidden" name="_csrf" value=(session.csrf);
                             button.link type="submit" { @if u.disabled_at.is_some() { "Re-enable with a setup link" } @else { "Reset" } }
                         }
@@ -834,7 +834,9 @@ async fn reset_user(
                 &state,
                 &login,
                 &token,
-                &format!("Reset {login}: signed out, password and authenticator cleared."),
+                &format!(
+                    "Reset {login}: signed out everywhere, password, authenticator, passkeys and recovery codes cleared."
+                ),
             );
             users_page(&state, &session, StatusCode::OK, Some((Tone::Good, msg))).await
         }
