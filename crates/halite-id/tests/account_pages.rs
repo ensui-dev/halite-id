@@ -13,18 +13,18 @@ const ORIGIN: &str = "http://localhost:8080";
 
 struct Site {
     app: axum::Router,
-    pool: sqlx::SqlitePool,
+    pool: sqlx::PgPool,
     _dir: tempfile::TempDir,
 }
 
 async fn site() -> Site {
     let dir = tempfile::tempdir().unwrap();
-    let pool = db::open(&dir.path().join("data")).await.unwrap();
+    let pool = db::open(&dir.path().join("data"), &halite_db::testing::database_url().await).await.unwrap();
     let state = AppState::new(pool.clone(), About::new("halite-id", "0.1.0"), ORIGIN, None);
     Site { app: router(state), pool, _dir: dir }
 }
 
-async fn add_user(pool: &sqlx::SqlitePool, login: &str, role: Role) -> String {
+async fn add_user(pool: &sqlx::PgPool, login: &str, role: Role) -> String {
     let email = format!("{login}@example.net");
     accounts::add(pool, &NewUser { login, display_name: "Test Person", email: &email, role }).await.unwrap()
 }
@@ -70,7 +70,7 @@ fn code(secret: &str, step: u64) -> String {
 /// Lets the next code pass even if its step was used (replay protection is covered by
 /// the sign-in tests; these tests need more codes than the ±1 step window gives).
 async fn allow_reuse(site: &Site, login: &str) {
-    sqlx::query("UPDATE users SET totp_last_step = NULL WHERE login = ?")
+    sqlx::query("UPDATE users SET totp_last_step = NULL WHERE login = $1")
         .bind(login)
         .execute(&site.pool)
         .await

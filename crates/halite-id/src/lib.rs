@@ -16,6 +16,7 @@ pub mod groups;
 pub mod jose;
 pub mod keys;
 pub mod logout;
+pub mod migrate;
 pub mod oidc;
 pub mod passkeys;
 pub mod recovery;

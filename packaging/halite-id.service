@@ -1,10 +1,11 @@
 # halite-id: Halite ID, the suite's single sign-on (sign-in pages and OpenID Connect).
-# Installed by packaging/install-id.sh. Its data (database, secret.key) lives in /var/lib/halite-id.
+# Installed by packaging/install-id.sh. Its database is in the local PostgreSQL
+# (database_url); secret.key lives in /var/lib/halite-id.
 [Unit]
 Description=Halite ID single sign-on
 Documentation=https://github.com/ensui-dev/docs-halite/blob/main/id/README.md
-Wants=network-online.target
-After=network-online.target
+Wants=network-online.target postgresql.service
+After=network-online.target postgresql.service
 
 [Service]
 Type=exec

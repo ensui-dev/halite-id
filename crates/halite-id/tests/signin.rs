@@ -10,11 +10,7 @@ use halite_id::{AppState, db, router};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
-async fn add_user(
-    pool: &sqlx::SqlitePool,
-    login: &str,
-    role: Role,
-) -> Result<String, accounts::AccountError> {
+async fn add_user(pool: &sqlx::PgPool, login: &str, role: Role) -> Result<String, accounts::AccountError> {
     let email = format!("{login}@example.net");
     accounts::add(pool, &NewUser { login, display_name: "Test Person", email: &email, role }).await
 }
@@ -25,7 +21,7 @@ struct Browser {
     app: axum::Router,
     cookie: Option<String>,
     _dir: tempfile::TempDir,
-    pool: sqlx::SqlitePool,
+    pool: sqlx::PgPool,
 }
 
 struct Page {
@@ -37,7 +33,8 @@ struct Page {
 impl Browser {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let pool = db::open(&dir.path().join("data")).await.unwrap();
+        let pool =
+            db::open(&dir.path().join("data"), &halite_db::testing::database_url().await).await.unwrap();
         let app = router(AppState::new(pool.clone(), About::new("halite-id", "0.1.0"), ORIGIN, None));
         Self { app, cookie: None, _dir: dir, pool }
     }
@@ -315,7 +312,7 @@ async fn disabling_a_user_signs_them_out() {
 #[tokio::test]
 async fn https_dashboards_use_host_prefixed_secure_cookies() {
     let dir = tempfile::tempdir().unwrap();
-    let pool = db::open(&dir.path().join("data")).await.unwrap();
+    let pool = db::open(&dir.path().join("data"), &halite_db::testing::database_url().await).await.unwrap();
     let app =
         router(AppState::new(pool.clone(), About::new("halite-id", "0.1.0"), "https://halite.test", None));
     let link = add_user(&pool, "mario-f", Role::Admin).await.unwrap();
@@ -383,7 +380,9 @@ async fn logins_matching_no_account_are_never_written_to_the_audit_log() {
 #[tokio::test]
 async fn failures_from_one_address_do_not_lock_the_owner_out_elsewhere() {
     let dir = tempfile::tempdir().unwrap();
-    let pool = halite_id::db::open(&dir.path().join("data")).await.unwrap();
+    let pool = halite_id::db::open(&dir.path().join("data"), &halite_db::testing::database_url().await)
+        .await
+        .unwrap();
     let state = AppState::new(pool.clone(), About::new("halite-id", "0.1.0"), ORIGIN, Some("x-client"));
     let app = router(state);
     add_user(&pool, "mario-f", Role::Admin).await.unwrap();

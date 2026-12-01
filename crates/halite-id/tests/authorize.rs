@@ -19,7 +19,7 @@ const FORGEJO: &str = "https://git.example.net/user/oauth2/halite-id/callback";
 
 struct Site {
     app: axum::Router,
-    pool: sqlx::SqlitePool,
+    pool: sqlx::PgPool,
     forgejo_secret: String,
     _dir: tempfile::TempDir,
 }
@@ -27,7 +27,7 @@ struct Site {
 async fn site() -> Site {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
-    let pool = db::open(&data).await.unwrap();
+    let pool = db::open(&data, &halite_db::testing::database_url().await).await.unwrap();
     let keys = Arc::new(halite_id::secrets::Sealer::load_or_create(&data).unwrap());
     let state = AppState::new(pool.clone(), About::new("halite-id", "0.1.0"), ISSUER, None).with_keys(keys);
     let forgejo_secret =
@@ -205,7 +205,7 @@ async fn first_party_apps_get_a_code_at_once() {
     assert!(code.starts_with("hco_"));
     assert_eq!(query_of(&loc, "state").as_deref(), Some("st4te"));
     assert_eq!(query_of(&loc, "iss").as_deref(), Some(ISSUER));
-    let row: (String, String, Option<String>, Option<String>, i64, i64) =
+    let row: (String, String, Option<String>, Option<String>, i64, bool) =
         sqlx::query_as("SELECT client_id, scope, nonce, code_challenge, expires_at - created_at, used_at IS NULL FROM auth_codes").fetch_one(&s.pool).await.unwrap();
     assert_eq!(
         row,
@@ -215,7 +215,7 @@ async fn first_party_apps_get_a_code_at_once() {
             Some("n0nce".into()),
             Some(CHALLENGE.into()),
             60,
-            1
+            true
         )
     );
     let stored: (String,) =
@@ -650,7 +650,7 @@ async fn a_verifier_without_a_challenge_is_a_pkce_downgrade_and_refused() {
     let s = site().await;
     let (cookie, _) = signed_in(&s).await;
     let mario = accounts::find(&s.pool, "mario-f").await.unwrap();
-    sqlx::query("INSERT INTO consents (user_id, client_id, scope, granted_at) VALUES (?, 'forgejo', 'openid profile email groups', 0)")
+    sqlx::query("INSERT INTO consents (user_id, client_id, scope, granted_at) VALUES ($1, 'forgejo', 'openid profile email groups', 0)")
         .bind(mario.id)
         .execute(&s.pool)
         .await

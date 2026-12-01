@@ -456,8 +456,8 @@ dependencies = [
 
 [[package]]
 name = "halite-audit"
-version = "0.1.0"
-source = "git+https://github.com/ensui-dev/halite-common?tag=v0.2.0#abd47b52fff67f2067c9628d38aaee82cdcf9f7f"
+version = "0.4.0"
+source = "git+https://github.com/ensui-dev/halite-common?tag=v0.4.0#7049009d004befcdd6df2e395620795258bea95a"
 dependencies = [
  "sqlx",
  "tracing",
@@ -465,8 +465,8 @@ dependencies = [
 
 [[package]]
 name = "halite-auth"
-version = "0.1.0"
-source = "git+https://github.com/ensui-dev/halite-common?tag=v0.2.0#abd47b52fff67f2067c9628d38aaee82cdcf9f7f"
+version = "0.4.0"
+source = "git+https://github.com/ensui-dev/halite-common?tag=v0.4.0#7049009d004befcdd6df2e395620795258bea95a"
 dependencies = [
  "argon2",
  "ring",
@@ -474,20 +474,34 @@ dependencies = [
 
 [[package]]
 name = "halite-core"
-version = "0.1.0"
-source = "git+https://github.com/ensui-dev/halite-common?tag=v0.2.0#abd47b52fff67f2067c9628d38aaee82cdcf9f7f"
+version = "0.4.0"
+source = "git+https://github.com/ensui-dev/halite-common?tag=v0.4.0#7049009d004befcdd6df2e395620795258bea95a"
 dependencies = [
  "serde",
 ]
 
 [[package]]
+name = "halite-db"
+version = "0.4.0"
+source = "git+https://github.com/ensui-dev/halite-common?tag=v0.4.0#7049009d004befcdd6df2e395620795258bea95a"
+dependencies = [
+ "ring",
+ "rustix",
+ "sqlx",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "halite-id"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "halite-audit",
  "halite-auth",
  "halite-core",
+ "halite-db",
  "halite-ui",
  "http-body-util",
  "maud",
@@ -507,8 +521,8 @@ dependencies = [
 
 [[package]]
 name = "halite-ui"
-version = "0.1.0"
-source = "git+https://github.com/ensui-dev/halite-common?tag=v0.2.0#abd47b52fff67f2067c9628d38aaee82cdcf9f7f"
+version = "0.4.0"
+source = "git+https://github.com/ensui-dev/halite-common?tag=v0.4.0#7049009d004befcdd6df2e395620795258bea95a"
 dependencies = [
  "axum",
  "maud",
@@ -1367,6 +1381,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "sqlx-core",
+ "sqlx-postgres",
  "sqlx-sqlite",
  "syn 2.0.119",
  "thiserror",
