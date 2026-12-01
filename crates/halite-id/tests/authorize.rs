@@ -708,3 +708,168 @@ async fn a_consent_posted_directly_still_needs_a_role() {
     let codes: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM auth_codes").fetch_one(&s.pool).await.unwrap();
     assert_eq!(codes.0, 0);
 }
+
+// ---------- access tokens for an API (RFC 8707, RFC 9068) and revocation (RFC 7009) ----------
+
+const API: &str = "https://ci.example.net";
+
+fn api_request(resource: &str) -> String {
+    auth(
+        "app",
+        "dev.ensui.halite:/callback",
+        &format!(
+            "&code_challenge={CHALLENGE}&code_challenge_method=S256&resource={}",
+            resource.replace(':', "%3A").replace('/', "%2F")
+        ),
+    )
+}
+
+fn api_exchange(code: &str, extra: &str) -> String {
+    format!(
+        "grant_type=authorization_code&client_id=app&code={code}&redirect_uri=dev.ensui.halite%3A%2Fcallback&code_verifier={VERIFIER}{extra}"
+    )
+}
+
+async fn revoke(s: &Site, basic: Option<(&str, &str)>, form: &str) -> StatusCode {
+    let mut req = Request::post("/revoke").header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+    if let Some((id, secret)) = basic {
+        req =
+            req.header(header::AUTHORIZATION, format!("Basic {}", b64(format!("{id}:{secret}").as_bytes())));
+    }
+    let resp = s.app.clone().oneshot(req.body(Body::from(form.to_owned())).unwrap()).await.unwrap();
+    assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+    resp.status()
+}
+
+async fn userinfo_status(s: &Site, access: &str) -> StatusCode {
+    let req = Request::get("/userinfo").header(header::AUTHORIZATION, format!("Bearer {access}"));
+    s.app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap().status()
+}
+
+#[tokio::test]
+async fn first_party_apps_get_jwt_access_tokens_for_an_api() {
+    use halite_id::access::{self, Approval};
+    let s = site().await;
+    let (cookie, _) = signed_in(&s).await;
+    clients::set_resource(&s.pool, "cicd", Some(API)).await.unwrap();
+    halite_id::groups::add(&s.pool, "deployers", "").await.unwrap();
+    access::set_role(&s.pool, "cicd", "deployer", &["deployers".into()], Approval::Auto).await.unwrap();
+
+    // Without a role in the API, the app can't get a token for it.
+    let (status, _, body) = get(&s, Some(&cookie), &api_request(API)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body.contains("Halite CI/CD"), "{body}");
+
+    halite_id::groups::add_member(&s.pool, "deployers", "mario-f").await.unwrap();
+    let (_, loc, _) = get(&s, Some(&cookie), &api_request(API)).await;
+    let code = query_of(&loc.unwrap(), "code").expect("a code");
+    let (status, tokens) = token(&s, None, &api_exchange(&code, &format!("&resource={API}"))).await;
+    assert_eq!(status, StatusCode::OK, "{tokens}");
+    let access_token = tokens["access_token"].as_str().unwrap();
+    let header: Value =
+        serde_json::from_slice(&b64url_decode(access_token.split('.').next().unwrap())).unwrap();
+    assert_eq!(header["typ"], "at+jwt", "RFC 9068 §2.1");
+    let at = verified_claims(&s, access_token).await;
+    assert_eq!(at["iss"], ISSUER);
+    assert_eq!(at["aud"], API);
+    assert_eq!(at["client_id"], "app");
+    assert_eq!(at["roles"], serde_json::json!(["deployer"]), "the roles in the API, not the app");
+    assert_eq!(at["preferred_username"], "mario-f");
+    assert_eq!(at["exp"].as_i64().unwrap() - at["iat"].as_i64().unwrap(), 600);
+    assert_eq!(at["jti"].as_str().unwrap().len(), 22);
+    let id = verified_claims(&s, tokens["id_token"].as_str().unwrap()).await;
+    assert_eq!(id["aud"], "app", "the ID token stays the app's");
+    assert_eq!(at["sub"], id["sub"]);
+    assert_eq!(userinfo_status(&s, access_token).await, StatusCode::OK);
+
+    // Refreshes keep the API; naming another one is refused.
+    let refresh =
+        |t: &str, extra: &str| format!("grant_type=refresh_token&client_id=app&refresh_token={t}{extra}");
+    let (status, body) = token(
+        &s,
+        None,
+        &refresh(tokens["refresh_token"].as_str().unwrap(), "&resource=https%3A%2F%2Fother.example.net"),
+    )
+    .await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_target")));
+    let (status, next) = token(&s, None, &refresh(tokens["refresh_token"].as_str().unwrap(), "")).await;
+    assert_eq!(status, StatusCode::OK, "{next}");
+    assert_eq!(verified_claims(&s, next["access_token"].as_str().unwrap()).await["aud"], API);
+
+    // Losing the API role ends the refreshes.
+    halite_id::groups::remove_member(&s.pool, "deployers", "mario-f").await.unwrap();
+    let (status, body) = token(&s, None, &refresh(next["refresh_token"].as_str().unwrap(), "")).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "{body}");
+}
+
+#[tokio::test]
+async fn api_tokens_are_only_for_first_party_apps_and_known_apis() {
+    let s = site().await;
+    let (cookie, _) = signed_in(&s).await;
+    clients::set_resource(&s.pool, "cicd", Some(API)).await.unwrap();
+    let (_, loc, _) = get(&s, Some(&cookie), &api_request("https://unknown.example.net")).await;
+    assert_eq!(query_of(&loc.unwrap(), "error").as_deref(), Some("invalid_target"));
+    let (_, loc, _) =
+        get(&s, Some(&cookie), &auth("forgejo", FORGEJO, "&resource=https%3A%2F%2Fci.example.net")).await;
+    assert_eq!(query_of(&loc.unwrap(), "error").as_deref(), Some("invalid_target"), "a third-party app");
+
+    // A code for the app alone can't be turned into an API token.
+    let code = app_code(&s, &cookie).await;
+    let (status, body) = token(&s, None, &api_exchange(&code, &format!("&resource={API}"))).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_target")));
+    let code = app_code(&s, &cookie).await;
+    let (status, tokens) = token(&s, None, &api_exchange(&code, "")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(tokens["access_token"].as_str().unwrap().starts_with("hat_"), "opaque without a resource");
+
+    assert!(clients::set_resource(&s.pool, "forgejo", Some(API)).await.is_err(), "one client per API");
+    assert!(clients::set_resource(&s.pool, "forgejo", Some("ci.example.net")).await.is_err());
+}
+
+#[tokio::test]
+async fn revoking_a_refresh_token_ends_the_sign_in() {
+    let s = site().await;
+    let (cookie, _) = signed_in(&s).await;
+    let code = app_code(&s, &cookie).await;
+    let (_, tokens) = token(&s, None, &api_exchange(&code, "")).await;
+    let (access_token, refresh) =
+        (tokens["access_token"].as_str().unwrap(), tokens["refresh_token"].as_str().unwrap());
+
+    // Another client's revocation, or a wrong secret, leaves the tokens alone.
+    let forgejo = ("forgejo", s.forgejo_secret.as_str());
+    assert_eq!(revoke(&s, Some(forgejo), &format!("token={refresh}")).await, StatusCode::OK);
+    assert_eq!(
+        revoke(&s, Some(("forgejo", "wrong")), &format!("token={refresh}")).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(userinfo_status(&s, access_token).await, StatusCode::OK);
+    // Unknown tokens get the same answer as known ones.
+    assert_eq!(revoke(&s, None, "client_id=app&token=hrt_nothing").await, StatusCode::OK);
+    assert_eq!(revoke(&s, None, "client_id=app").await, StatusCode::BAD_REQUEST);
+
+    let form = format!("token={refresh}&token_type_hint=refresh_token&client_id=app");
+    assert_eq!(revoke(&s, None, &form).await, StatusCode::OK);
+    assert_eq!(userinfo_status(&s, access_token).await, StatusCode::UNAUTHORIZED, "the whole sign-in");
+    let (status, body) =
+        token(&s, None, &format!("grant_type=refresh_token&client_id=app&refresh_token={refresh}")).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")));
+
+    // An access token alone.
+    let code = app_code(&s, &cookie).await;
+    let (_, tokens) = token(&s, None, &api_exchange(&code, "")).await;
+    let access_token = tokens["access_token"].as_str().unwrap();
+    assert_eq!(revoke(&s, None, &format!("token={access_token}&client_id=app")).await, StatusCode::OK);
+    assert_eq!(userinfo_status(&s, access_token).await, StatusCode::UNAUTHORIZED);
+    let (status, _) = token(
+        &s,
+        None,
+        &format!(
+            "grant_type=refresh_token&client_id=app&refresh_token={}",
+            tokens["refresh_token"].as_str().unwrap()
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "the refresh token still works");
+    let audited = halite_audit::recent(&s.pool, 50).await.unwrap();
+    assert_eq!(audited.iter().filter(|e| e.action == "oidc.revoke").count(), 2);
+}

@@ -38,6 +38,7 @@ async fn discovery_describes_the_provider() {
         ("userinfo_endpoint", "https://id.example.net/userinfo"),
         ("jwks_uri", "https://id.example.net/jwks"),
         ("end_session_endpoint", "https://id.example.net/logout"),
+        ("revocation_endpoint", "https://id.example.net/revoke"),
     ] {
         assert_eq!(doc[key], value, "{key}");
     }

@@ -42,6 +42,10 @@ pub struct Client {
     pub first_party: bool,
     /// Disabled clients can't sign anyone in.
     pub disabled: bool,
+    /// The API this client is, if it is one (RFC 8707 resource indicator, e.g. Halite
+    /// CI/CD's `https://halite-cicd.example.net`): first-party apps may ask for access
+    /// tokens for it, carrying the person's roles in this client.
+    pub resource: Option<String>,
 }
 
 /// A client operation failed.
@@ -181,9 +185,11 @@ pub async fn remove(pool: &PgPool, client_id: &str) -> Result<bool, ClientError>
         == 1)
 }
 
-type Row = (String, String, String, String, bool, Option<i64>);
+type Row = (String, String, String, String, bool, Option<i64>, String);
 
-fn from_row((client_id, name, kind, uris, first_party, disabled_at): Row) -> Client {
+const COLUMNS: &str = "client_id, name, kind, redirect_uris, first_party, disabled_at, resource";
+
+fn from_row((client_id, name, kind, uris, first_party, disabled_at, resource): Row) -> Client {
     Client {
         client_id,
         name,
@@ -191,6 +197,7 @@ fn from_row((client_id, name, kind, uris, first_party, disabled_at): Row) -> Cli
         redirect_uris: serde_json::from_str(&uris).unwrap_or_default(),
         first_party,
         disabled: disabled_at.is_some(),
+        resource: Some(resource).filter(|r| !r.is_empty()),
     }
 }
 
@@ -200,11 +207,73 @@ fn from_row((client_id, name, kind, uris, first_party, disabled_at): Row) -> Cli
 /// The database error.
 pub async fn find(pool: &PgPool, client_id: &str) -> Result<Option<Client>, ClientError> {
     let row: Option<Row> =
-        sqlx::query_as("SELECT client_id, name, kind, redirect_uris, first_party, disabled_at FROM clients WHERE client_id = $1")
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM clients WHERE client_id = $1")))
             .bind(client_id)
             .fetch_optional(pool)
             .await?;
     Ok(row.map(from_row))
+}
+
+/// The enabled client that is the API named by this resource indicator.
+///
+/// # Errors
+/// The database error.
+pub async fn find_by_resource(pool: &PgPool, resource: &str) -> Result<Option<Client>, ClientError> {
+    if resource.is_empty() {
+        return Ok(None);
+    }
+    let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM clients WHERE resource = $1 AND disabled_at IS NULL"
+    )))
+    .bind(resource)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(from_row))
+}
+
+/// Whether a resource indicator is acceptable: an absolute `https://host[/path]` URI (or
+/// `http://localhost…` for testing), without query or fragment (RFC 8707 §2).
+#[must_use]
+pub fn valid_resource(uri: &str) -> bool {
+    let rest = uri.strip_prefix("https://").or_else(|| {
+        uri.strip_prefix("http://").filter(|r| r.starts_with("localhost") || r.starts_with("127.0.0.1"))
+    });
+    rest.is_some_and(|r| {
+        uri.len() <= 300
+            && !r.is_empty()
+            && !r.starts_with('/')
+            && !uri.contains(['?', '#'])
+            && !uri.chars().any(|c| c.is_whitespace() || c.is_control())
+    })
+}
+
+/// Makes a client the API named by `resource`, or no API (`None`).
+///
+/// # Errors
+/// [`ClientError::Invalid`] for an unacceptable URI or one another client already names,
+/// [`ClientError::NotFound`], or the database error.
+pub async fn set_resource(pool: &PgPool, client_id: &str, resource: Option<&str>) -> Result<(), ClientError> {
+    if let Some(r) = resource
+        && !valid_resource(r)
+    {
+        return Err(ClientError::Invalid(format!(
+            "{r:?} isn't an acceptable resource (https://host[/path], no query or fragment)"
+        )));
+    }
+    let updated = sqlx::query("UPDATE clients SET resource = $1 WHERE client_id = $2")
+        .bind(resource.unwrap_or(""))
+        .bind(client_id)
+        .execute(pool)
+        .await;
+    match updated {
+        Ok(r) if r.rows_affected() == 0 => Err(ClientError::NotFound(client_id.to_owned())),
+        Ok(_) => Ok(()),
+        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => Err(ClientError::Invalid(format!(
+            "another client already is the API {}",
+            resource.unwrap_or_default()
+        ))),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Every client, by ID.
@@ -213,7 +282,7 @@ pub async fn find(pool: &PgPool, client_id: &str) -> Result<Option<Client>, Clie
 /// The database error.
 pub async fn list(pool: &PgPool) -> Result<Vec<Client>, ClientError> {
     let rows: Vec<Row> =
-        sqlx::query_as("SELECT client_id, name, kind, redirect_uris, first_party, disabled_at FROM clients ORDER BY client_id")
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM clients ORDER BY client_id")))
             .fetch_all(pool)
             .await?;
     Ok(rows.into_iter().map(from_row).collect())
@@ -267,6 +336,25 @@ mod tests {
             "ftp://x.y/z",
         ] {
             assert!(!valid_redirect(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn resource_indicators() {
+        for ok in ["https://halite-cicd.ensui.dev", "https://api.example.net/v1", "http://localhost:8080"] {
+            assert!(valid_resource(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "halite-cicd",
+            "https://",
+            "https:///x",
+            "http://ci.example.net",
+            "https://ci.example.net/?a=1",
+            "https://ci.example.net/#x",
+            "https://ci.example.net/a b",
+        ] {
+            assert!(!valid_resource(bad), "{bad}");
         }
     }
 }
