@@ -187,7 +187,10 @@ async fn pairing_a_new_authenticator_replaces_the_old_one() {
     let (status, page) = get(&s, &cookie, "/account/totp").await;
     assert_eq!(status, StatusCode::OK);
     assert!(page.contains("<svg") && page.contains("otpauth://totp/"), "QR code and link shown");
-    assert!(page.contains("otpauth://totp/Halite%20ID:") && page.contains("issuer=Halite%20ID"), "named Halite ID");
+    assert!(
+        page.contains("otpauth://totp/Halite%20ID:") && page.contains("issuer=Halite%20ID"),
+        "named Halite ID"
+    );
     let new = page.split(r#"name="secret" value=""#).nth(1).unwrap().split('"').next().unwrap().to_owned();
     let form =
         |c: &str, nc: &str| format!("_csrf={csrf}&current={}&code={c}&secret={new}&new_code={nc}", enc(PASS));
