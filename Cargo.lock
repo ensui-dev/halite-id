@@ -457,6 +457,7 @@ dependencies = [
 [[package]]
 name = "halite-audit"
 version = "0.4.0"
+source = "git+https://github.com/ensui-dev/halite-common?rev=7b7f339c6db6efee1f3f4b93edb8828db9e1c7cd#7b7f339c6db6efee1f3f4b93edb8828db9e1c7cd"
 dependencies = [
  "sqlx",
  "tracing",
@@ -465,6 +466,7 @@ dependencies = [
 [[package]]
 name = "halite-auth"
 version = "0.4.0"
+source = "git+https://github.com/ensui-dev/halite-common?rev=7b7f339c6db6efee1f3f4b93edb8828db9e1c7cd#7b7f339c6db6efee1f3f4b93edb8828db9e1c7cd"
 dependencies = [
  "argon2",
  "ring",
@@ -473,6 +475,7 @@ dependencies = [
 [[package]]
 name = "halite-core"
 version = "0.4.0"
+source = "git+https://github.com/ensui-dev/halite-common?rev=7b7f339c6db6efee1f3f4b93edb8828db9e1c7cd#7b7f339c6db6efee1f3f4b93edb8828db9e1c7cd"
 dependencies = [
  "serde",
 ]
@@ -480,6 +483,7 @@ dependencies = [
 [[package]]
 name = "halite-db"
 version = "0.4.0"
+source = "git+https://github.com/ensui-dev/halite-common?rev=7b7f339c6db6efee1f3f4b93edb8828db9e1c7cd#7b7f339c6db6efee1f3f4b93edb8828db9e1c7cd"
 dependencies = [
  "ring",
  "rustix",
@@ -518,6 +522,7 @@ dependencies = [
 [[package]]
 name = "halite-ui"
 version = "0.4.0"
+source = "git+https://github.com/ensui-dev/halite-common?rev=7b7f339c6db6efee1f3f4b93edb8828db9e1c7cd#7b7f339c6db6efee1f3f4b93edb8828db9e1c7cd"
 dependencies = [
  "axum",
  "maud",
