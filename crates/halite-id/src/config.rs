@@ -23,6 +23,65 @@ pub struct Config {
     pub database_url: String,
     /// The web listener.
     pub web: WebConfig,
+    /// An Android app whose sign-in returns through an App Link on this site (e.g. the
+    /// Halite app): Halite ID then serves `/.well-known/assetlinks.json` for it and a
+    /// plain page at `/app/callback`. Optional.
+    #[serde(default)]
+    pub android_app: Option<AndroidApp>,
+}
+
+/// The Android app allowed to open this site's `/app/…` links (Digital Asset Links).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AndroidApp {
+    /// Its package name, e.g. `dev.ensui.halite`.
+    pub package: String,
+    /// The SHA-256 fingerprints of its signing certificates (`AA:BB:…`, 32 bytes).
+    pub sha256_cert_fingerprints: Vec<String>,
+}
+
+impl AndroidApp {
+    /// The `assetlinks.json` document.
+    #[must_use]
+    pub fn assetlinks(&self) -> serde_json::Value {
+        serde_json::json!([{
+            "relation": ["delegate_permission/common.handle_all_urls"],
+            "target": {
+                "namespace": "android_app",
+                "package_name": self.package,
+                "sha256_cert_fingerprints": self.sha256_cert_fingerprints,
+            }
+        }])
+    }
+
+    fn problems(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        let segment = |s: &str| {
+            s.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        };
+        if self.package.split('.').count() < 2 || !self.package.split('.').all(segment) {
+            problems.push(format!(
+                "android_app.package {:?} must be a package name like dev.example.app",
+                self.package
+            ));
+        }
+        if self.sha256_cert_fingerprints.is_empty() {
+            problems.push("android_app.sha256_cert_fingerprints needs at least one fingerprint".into());
+        }
+        for f in &self.sha256_cert_fingerprints {
+            let ok = f.split(':').count() == 32
+                && f.split(':').all(|h| {
+                    h.len() == 2 && h.bytes().all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+                });
+            if !ok {
+                problems.push(format!(
+                    "android_app fingerprint {f:?} must be 32 uppercase hex bytes separated by colons"
+                ));
+            }
+        }
+        problems
+    }
 }
 
 /// The database the installer sets up: the local server's socket, peer authentication.
@@ -130,6 +189,9 @@ impl Config {
         {
             problems.push(format!("web.client_ip_header {h:?} must be a header name like CF-Connecting-IP"));
         }
+        if let Some(app) = &self.android_app {
+            problems.extend(app.problems());
+        }
         problems
     }
 }
@@ -155,5 +217,25 @@ mod tests {
                 .is_err(),
             "unknown keys refused"
         );
+    }
+
+    #[test]
+    fn an_android_app_is_checked() {
+        let fp = ["CE"; 32].join(":");
+        let web = "[web]\nlisten = \"127.0.0.1:1\"\npublic_url = \"https://id.example.net\"\n";
+        let good = Config::parse(&format!(
+            "{web}[android_app]\npackage = \"dev.ensui.halite\"\nsha256_cert_fingerprints = [\"{fp}\"]\n"
+        ))
+        .unwrap();
+        assert_eq!(good.validate(), Vec::<String>::new());
+        let doc = good.android_app.unwrap().assetlinks();
+        assert_eq!(doc[0]["target"]["package_name"], "dev.ensui.halite");
+        assert_eq!(doc[0]["relation"][0], "delegate_permission/common.handle_all_urls");
+        let bad = Config::parse(&format!(
+            "{web}[android_app]\npackage = \"halite\"\nsha256_cert_fingerprints = [\"ce:d0\"]\n"
+        ))
+        .unwrap();
+        let all = bad.validate().join("\n");
+        assert!(all.contains("package name") && all.contains("uppercase hex"), "{all}");
     }
 }

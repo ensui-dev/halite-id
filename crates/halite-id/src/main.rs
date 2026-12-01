@@ -18,6 +18,8 @@
 //! - `halite-id client add <id> --name NAME --redirect URI [--redirect URI…] [--public]
 //!   [--first-party]`: register an app; prints a confidential client's secret once
 //! - `halite-id client secret <id>` (a new secret), `client remove <id>`, `client list`
+//! - `halite-id client resource <id> <https://…>|--none`: make a client an API that
+//!   first-party apps may ask access tokens for (RFC 8707), e.g. Halite CI/CD
 //! - `halite-id keys rotate`: a new ID-token signing key (the old one stays published 48 h)
 //! - `halite-id app role set <client> <role> [--group G…] [--approval auto|admin]`: declare
 //!   an app's role, granted by those groups, applying at once (`auto`, the default) or after
@@ -86,6 +88,7 @@ enum AdminAction {
     ClientSecret(String),
     ClientRemove(String),
     ClientList,
+    ClientResource { id: String, resource: Option<String> },
     KeysRotate,
     AppRoleSet { client: String, role: String, groups: Vec<String>, approval: Approval },
     AppRoleRemove { client: String, role: String },
@@ -203,6 +206,9 @@ fn admin_action(args: &[String]) -> Option<AdminAction> {
         [c, a, id] if c == "client" && a == "secret" => AdminAction::ClientSecret(s(id)),
         [c, a, id] if c == "client" && a == "remove" => AdminAction::ClientRemove(s(id)),
         [c, a] if c == "client" && a == "list" => AdminAction::ClientList,
+        [c, a, id, r] if c == "client" && a == "resource" => {
+            AdminAction::ClientResource { id: s(id), resource: (r != "--none").then(|| s(r)) }
+        }
         [c, a] if c == "keys" && a == "rotate" => AdminAction::KeysRotate,
         [c, r, a, client, role, rest @ ..] if c == "app" && r == "role" && a == "set" => {
             return app_role_set(client, role, rest);
@@ -278,6 +284,7 @@ fn usage() -> String {
          {0} group members <group> [--config PATH]\n       {0} audit [--limit N] [--config PATH]\n       \
          {0} client add <id> --name NAME --redirect URI [--redirect URI…] [--public] [--first-party] [--config PATH]\n       \
          {0} client secret|remove <id> [--config PATH]\n       {0} client list [--config PATH]\n       \
+         {0} client resource <id> <https://…>|--none [--config PATH]\n       \
          {0} keys rotate [--config PATH]\n       \
          {0} app role set <client> <role> [--group G…] [--approval auto|admin] [--config PATH]\n       \
          {0} app role remove <client> <role> [--config PATH]\n       {0} app roles <client> [--config PATH]\n       \
@@ -355,10 +362,13 @@ async fn serve(config: Config) -> Result<(), String> {
         .await
         .map_err(|e| format!("cannot listen on {}: {e}", config.web.listen))?;
     let keys = halite_id::secrets::Sealer::load_or_create(&config.data_dir).map_err(|e| e.to_string())?;
-    let app = router(
+    let mut state =
         AppState::new(pool.clone(), ABOUT, &config.web.public_url, config.web.client_ip_header.as_deref())
-            .with_keys(std::sync::Arc::new(keys)),
-    );
+            .with_keys(std::sync::Arc::new(keys));
+    if let Some(android) = config.android_app.clone() {
+        state = state.with_android_app(android);
+    }
+    let app = router(state);
     info!("{ABOUT}: on http://{} (public {})", config.web.listen, config.web.public_url);
     axum::serve(listener, app).with_graceful_shutdown(wait_for_signal()).await.map_err(|e| e.to_string())?;
     pool.close().await;
@@ -541,12 +551,23 @@ async fn client_admin(pool: &sqlx::PgPool, action: AdminAction) -> Result<(), St
             for c in all {
                 let kind = if c.kind == Kind::Public { "public" } else { "confidential" };
                 let party = if c.first_party { ", first-party" } else { "" };
+                let api = c.resource.as_deref().map_or_default(|r| format!("; the API {r}"));
                 println!(
-                    "{} ({}): {kind}{party}; redirects {}",
+                    "{} ({}): {kind}{party}; redirects {}{api}",
                     c.client_id,
                     c.name,
                     c.redirect_uris.join(" ")
                 );
+            }
+        }
+        AdminAction::ClientResource { id, resource } => {
+            clients::set_resource(pool, &id, resource.as_deref()).await.map_err(e)?;
+            audit_cli(pool, "client.resource", &id, Some(resource.as_deref().unwrap_or("none"))).await;
+            match resource {
+                Some(r) => println!(
+                    "Client {id} is now the API {r}: first-party apps may ask for access tokens for it."
+                ),
+                None => println!("Client {id} is no longer an API."),
             }
         }
         _ => unreachable!("only client actions reach client_admin"),
@@ -700,7 +721,8 @@ async fn run_admin(config: &Config, action: AdminAction) -> Result<(), String> {
         a @ (AdminAction::ClientAdd { .. }
         | AdminAction::ClientSecret(_)
         | AdminAction::ClientRemove(_)
-        | AdminAction::ClientList) => client_admin(&pool, a).await,
+        | AdminAction::ClientList
+        | AdminAction::ClientResource { .. }) => client_admin(&pool, a).await,
         AdminAction::KeysRotate => {
             let keys =
                 halite_id::secrets::Sealer::load_or_create(&config.data_dir).map_err(|e| e.to_string())?;

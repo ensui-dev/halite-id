@@ -109,9 +109,18 @@ pub fn thumbprint(point: &[u8]) -> String {
 /// # Errors
 /// If the key is unusable or signing fails.
 pub fn sign_es256(pkcs8: &[u8], kid: &str, claims: &Value) -> Result<String, String> {
+    sign_es256_typed(pkcs8, kid, "JWT", claims)
+}
+
+/// [`sign_es256`] with another `typ` header, e.g. `at+jwt` for an access token (RFC 9068
+/// §2.1), so it can't be mistaken for an ID token.
+///
+/// # Errors
+/// If the key is unusable or signing fails.
+pub fn sign_es256_typed(pkcs8: &[u8], kid: &str, typ: &str, claims: &Value) -> Result<String, String> {
     let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8, &SystemRandom::new())
         .map_err(|e| format!("signing key: {e}"))?;
-    let header = json!({ "alg": "ES256", "typ": "JWT", "kid": kid });
+    let header = json!({ "alg": "ES256", "typ": typ, "kid": kid });
     let input =
         format!("{}.{}", b64url(header.to_string().as_bytes()), b64url(claims.to_string().as_bytes()));
     let sig = pair.sign(&SystemRandom::new(), input.as_bytes()).map_err(|_| "signing failed".to_owned())?;

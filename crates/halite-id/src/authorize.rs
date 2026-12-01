@@ -5,6 +5,10 @@
 //! redirects to the app with a one-time code (60 seconds), its `state` and the issuer
 //! (`iss`, RFC 9207). Requests naming an unknown client or a redirect URI it didn't
 //! register get an error page, never a redirect.
+//!
+//! A first-party app may name an API with `resource` (RFC 8707): a registered client
+//! that is that API. The person must have access to the API too; the code remembers it,
+//! and the token endpoint then issues a JWT access token for it.
 
 use axum::Form;
 use axum::Router;
@@ -61,6 +65,9 @@ pub struct AuthRequest {
     /// `none`: don't show any page; fail if not signed in or consent is needed.
     #[serde(default)]
     pub prompt: Option<String>,
+    /// The API the access token is for (RFC 8707), e.g. Halite CI/CD's public URL.
+    #[serde(default)]
+    pub resource: Option<String>,
 }
 
 fn now() -> i64 {
@@ -93,6 +100,7 @@ impl AuthRequest {
             ("nonce", &self.nonce),
             ("code_challenge", &self.code_challenge),
             ("code_challenge_method", &self.code_challenge_method),
+            ("resource", &self.resource),
         ] {
             pairs.push((k, v.as_deref()));
         }
@@ -199,6 +207,33 @@ fn validate<'a>(
     Ok((client, scopes))
 }
 
+/// The API named by `resource`, if any: only first-party apps may ask for one, and it must
+/// be a registered, enabled client that is that API.
+async fn api_for(
+    state: &AppState,
+    req: &AuthRequest,
+    client: &Client,
+    issuer: &str,
+) -> Result<Option<Client>, Box<Response>> {
+    let Some(resource) = req.resource.as_deref() else { return Ok(None) };
+    if !client.first_party {
+        return fail(error_to_app(
+            req,
+            "invalid_target",
+            "only first-party apps may ask for an API's access token",
+            issuer,
+        ));
+    }
+    match clients::find_by_resource(&state.db, resource).await {
+        Ok(Some(api)) => Ok(Some(api)),
+        Ok(None) => fail(error_to_app(req, "invalid_target", "unknown resource", issuer)),
+        Err(e) => {
+            tracing::error!("cannot look up a resource: {e}");
+            fail(error_to_app(req, "server_error", "try again", issuer))
+        }
+    }
+}
+
 async fn has_consent(pool: &PgPool, user_id: i64, client_id: &str, scopes: &[&str]) -> bool {
     let row: Option<(String,)> =
         sqlx::query_as("SELECT scope FROM consents WHERE user_id = $1 AND client_id = $2")
@@ -234,8 +269,8 @@ async fn issue_code(
 ) -> Response {
     let code = token::new_token("hco_");
     let stored = sqlx::query(
-        "INSERT INTO auth_codes (code_hash, client_id, user_id, redirect_uri, scope, nonce, code_challenge, auth_time, amr, created_at, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        "INSERT INTO auth_codes (code_hash, client_id, user_id, redirect_uri, scope, nonce, code_challenge, auth_time, amr, created_at, expires_at, resource) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
     )
     .bind(token::hash(&code))
     .bind(&client.client_id)
@@ -248,6 +283,7 @@ async fn issue_code(
     .bind(&amr)
     .bind(now())
     .bind(now() + CODE_LIFETIME)
+    .bind(req.resource.as_deref().unwrap_or(""))
     .execute(&state.db)
     .await;
     if let Err(e) = stored {
@@ -293,6 +329,7 @@ fn consent_page(session: &Session, client: &Client, req: &AuthRequest, scopes: &
             @if let Some(v) = &req.nonce { (hidden("nonce", v)) }
             @if let Some(v) = &req.code_challenge { (hidden("code_challenge", v)) }
             @if let Some(v) = &req.code_challenge_method { (hidden("code_challenge_method", v)) }
+            @if let Some(v) = &req.resource { (hidden("resource", v)) }
             div.actions {
                 button type="submit" name="decision" value="allow" { "Allow" }
                 button.link type="submit" name="decision" value="deny" { "Don't allow" }
@@ -382,6 +419,10 @@ async fn authorize(
         Ok(ok) => ok,
         Err(r) => return *r,
     };
+    let api = match api_for(&state, &req, client, &issuer).await {
+        Ok(api) => api,
+        Err(r) => return *r,
+    };
     let none = req.prompt.as_deref() == Some("none");
     let signed_in = signin::current(&state, &headers).await.filter(|(_, s)| s.stage == "full");
     let Some((cookie, session)) = signed_in else {
@@ -391,8 +432,10 @@ async fn authorize(
         let back = format!("/authorize?{}", req.query());
         return Redirect::to(&format!("/login?next={}", enc(&back))).into_response();
     };
-    if let Some(refusal) = check_access(&state, &req, client, &session, &origin, none, &issuer).await {
-        return refusal;
+    for app in std::iter::once(client).chain(api.as_ref()) {
+        if let Some(refusal) = check_access(&state, &req, app, &session, &origin, none, &issuer).await {
+            return refusal;
+        }
     }
     if !client.first_party && !has_consent(&state.db, session.user.id, &client.client_id, &scopes).await {
         if none {
@@ -439,6 +482,9 @@ async fn consent(
         Ok(ok) => ok,
         Err(r) => return *r,
     };
+    if let Err(r) = api_for(&state, &req, client, &issuer).await {
+        return *r;
+    }
     let event = |outcome| Event {
         actor: &session.user.login,
         action: "oidc.consent",

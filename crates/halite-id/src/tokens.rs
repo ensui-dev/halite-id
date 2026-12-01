@@ -1,8 +1,14 @@
-//! The token endpoint (`POST /token`) and the user info endpoint (`/userinfo`).
+//! The token endpoint (`POST /token`), token revocation (`POST /revoke`, RFC 7009) and the
+//! user info endpoint (`/userinfo`).
 //!
 //! - `authorization_code`: exchanges a one-time code (same client, same redirect URI,
 //!   PKCE verifier matching the S256 challenge) for an ID token (ES256, 10 minutes), an
-//!   opaque access token (10 minutes, for `/userinfo`) and a refresh token (30 days).
+//!   access token (10 minutes) and a refresh token (30 days).
+//! - The access token is opaque (for `/userinfo`), unless the authorization request named
+//!   an API (`resource`, RFC 8707): then it's a JWT for that API (RFC 9068: `typ` `at+jwt`,
+//!   `aud` the resource, the person's roles in the API, signed with the ID-token keys), which
+//!   the API checks offline against `/jwks`. A token request may repeat the same `resource`
+//!   but not name another one; refreshes keep it.
 //! - `refresh_token`: rotates the refresh token (the old one stops working) and issues
 //!   new tokens. Reusing a used refresh token, or a used code, revokes every token from
 //!   that sign-in (its family). Disabled users can't refresh.
@@ -34,7 +40,10 @@ pub const REFRESH_LIFETIME: i64 = 30 * 24 * 3600;
 
 /// The routes of this module.
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/token", post(token_endpoint)).route("/userinfo", get(userinfo).post(userinfo))
+    Router::new()
+        .route("/token", post(token_endpoint))
+        .route("/revoke", post(revoke))
+        .route("/userinfo", get(userinfo).post(userinfo))
 }
 
 fn now() -> i64 {
@@ -75,6 +84,8 @@ struct TokenForm {
     client_id: Option<String>,
     #[serde(default)]
     client_secret: Option<String>,
+    #[serde(default)]
+    resource: Option<String>,
 }
 
 fn percent_decode(s: &str) -> String {
@@ -212,6 +223,8 @@ struct Grant {
     /// How the person signed in (space-separated), for `amr`.
     amr: String,
     nonce: Option<String>,
+    /// The API the access token is for; empty for none.
+    resource: String,
 }
 
 async fn issue(state: &AppState, grant: &Grant) -> Result<Response, Box<Response>> {
@@ -244,7 +257,12 @@ async fn issue(state: &AppState, grant: &Grant) -> Result<Response, Box<Response
         claims["nonce"] = json!(n);
     }
     let id_token = crate::jose::sign_es256(&pkcs8, &kid, &claims).map_err(|e| server_error(&e))?;
-    let access = token::new_token("hat_");
+    let access = if grant.resource.is_empty() {
+        token::new_token("hat_")
+    } else {
+        let at = api_claims(state, grant, &claims, now).await?;
+        crate::jose::sign_es256_typed(&pkcs8, &kid, "at+jwt", &at).map_err(|e| server_error(&e))?
+    };
     let refresh = token::new_token("hrt_");
     let mut tx = state.db.begin().await.map_err(|e| server_error(&e.to_string()))?;
     sqlx::query("INSERT INTO access_tokens (token_hash, family, client_id, user_id, scope, expires_at) VALUES ($1, $2, $3, $4, $5, $6)")
@@ -258,7 +276,7 @@ async fn issue(state: &AppState, grant: &Grant) -> Result<Response, Box<Response
         .await
         .map_err(|e| server_error(&e.to_string()))?;
     sqlx::query(
-        "INSERT INTO refresh_tokens (token_hash, family, client_id, user_id, scope, auth_time, amr, created_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        "INSERT INTO refresh_tokens (token_hash, family, client_id, user_id, scope, auth_time, amr, created_at, expires_at, resource) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(token::hash(&refresh))
     .bind(&grant.family)
@@ -269,6 +287,7 @@ async fn issue(state: &AppState, grant: &Grant) -> Result<Response, Box<Response
     .bind(&grant.amr)
     .bind(now)
     .bind(now + REFRESH_LIFETIME)
+    .bind(&grant.resource)
     .execute(&mut *tx)
     .await
     .map_err(|e| server_error(&e.to_string()))?;
@@ -298,6 +317,71 @@ async fn issue(state: &AppState, grant: &Grant) -> Result<Response, Box<Response
     Ok(resp)
 }
 
+/// The claims of a JWT access token for the grant's API (RFC 9068 §2.2): the person's
+/// roles in that API, which must still have them (or declare no roles).
+async fn api_claims(state: &AppState, grant: &Grant, id: &Value, now: i64) -> Result<Value, Box<Response>> {
+    let refused = |d: &str| oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", d);
+    let api = match clients::find_by_resource(&state.db, &grant.resource).await {
+        Ok(Some(api)) => api,
+        Ok(None) => {
+            return Err(oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_target",
+                "the API is no longer registered",
+            ));
+        }
+        Err(e) => {
+            tracing::error!("token endpoint: {e}");
+            return Err(oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "try again"));
+        }
+    };
+    let roles = match crate::access::effective_roles(&state.db, grant.user_id, &api.client_id).await {
+        Ok(None) => None,
+        Ok(Some(roles)) if roles.is_empty() => return Err(refused("the account has no access to this API")),
+        Ok(Some(roles)) => Some(roles),
+        Err(e) => {
+            tracing::error!("token endpoint: {e}");
+            return Err(oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "try again"));
+        }
+    };
+    let mut jti = [0u8; 16];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut jti)
+        .map_err(|_| oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "try again"))?;
+    let mut claims = json!({
+        "iss": state.public_url,
+        "sub": id["sub"],
+        "aud": grant.resource,
+        "client_id": grant.client_id,
+        "iat": now,
+        "exp": now + TOKEN_LIFETIME,
+        "jti": crate::jose::b64url(&jti),
+        "scope": grant.scope,
+        "auth_time": grant.auth_time,
+    });
+    for name in ["amr", "preferred_username", "name"] {
+        if let Some(v) = id.get(name) {
+            claims[name] = v.clone();
+        }
+    }
+    if let Some(roles) = roles {
+        claims["roles"] = json!(roles);
+    }
+    Ok(claims)
+}
+
+/// Whether a token request's `resource`, if it names one, is the grant's (a request may
+/// repeat it but not switch to another API).
+fn same_resource(form: &TokenForm, granted: &str) -> Result<(), Box<Response>> {
+    match form.resource.as_deref() {
+        Some(r) if r != granted => Err(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_target",
+            "resource differs from the one the sign-in was for",
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Revokes every token of a family (a reused code or refresh token).
 async fn revoke_family(pool: &PgPool, family: &str) {
     let now = now();
@@ -311,7 +395,8 @@ async fn revoke_family(pool: &PgPool, family: &str) {
     }
 }
 
-type CodeRow = (String, i64, String, String, Option<String>, Option<String>, i64, String, i64, Option<i64>);
+type CodeRow =
+    (String, i64, String, String, Option<String>, Option<String>, i64, String, i64, Option<i64>, String);
 
 async fn code_grant(state: &AppState, client: &Client, form: &TokenForm) -> Result<Grant, Box<Response>> {
     let invalid = |d: &str| oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", d);
@@ -320,7 +405,7 @@ async fn code_grant(state: &AppState, client: &Client, form: &TokenForm) -> Resu
     };
     let hash = token::hash(code);
     let row: Option<CodeRow> = sqlx::query_as(
-        "SELECT client_id, user_id, redirect_uri, scope, nonce, code_challenge, auth_time, amr, expires_at, used_at FROM auth_codes WHERE code_hash = $1",
+        "SELECT client_id, user_id, redirect_uri, scope, nonce, code_challenge, auth_time, amr, expires_at, used_at, resource FROM auth_codes WHERE code_hash = $1",
     )
     .bind(&hash)
     .fetch_optional(&state.db)
@@ -337,6 +422,7 @@ async fn code_grant(state: &AppState, client: &Client, form: &TokenForm) -> Resu
         amr,
         expires_at,
         used_at,
+        resource,
     )) = row
     else {
         return Err(invalid("unknown code"));
@@ -355,6 +441,7 @@ async fn code_grant(state: &AppState, client: &Client, form: &TokenForm) -> Resu
     if form.redirect_uri.as_deref() != Some(redirect_uri.as_str()) {
         return Err(invalid("redirect_uri doesn't match the authorization request"));
     }
+    same_resource(form, &resource)?;
     match (challenge, form.code_verifier.as_deref()) {
         (Some(c), Some(v)) if (43..=128).contains(&v.len()) && s256(v) == c => {}
         (Some(_), _) => return Err(invalid("code_verifier doesn't match the code_challenge")),
@@ -376,10 +463,10 @@ async fn code_grant(state: &AppState, client: &Client, form: &TokenForm) -> Resu
         revoke_family(&state.db, &hash).await;
         return Err(invalid("the code was already used"));
     }
-    Ok(Grant { family: hash, client_id, user_id, scope, auth_time, amr, nonce })
+    Ok(Grant { family: hash, client_id, user_id, scope, auth_time, amr, nonce, resource })
 }
 
-type RefreshRow = (String, String, i64, String, i64, String, i64, Option<i64>, Option<i64>);
+type RefreshRow = (String, String, i64, String, i64, String, i64, Option<i64>, Option<i64>, String);
 
 async fn refresh_grant(state: &AppState, client: &Client, form: &TokenForm) -> Result<Grant, Box<Response>> {
     let invalid = |d: &str| oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", d);
@@ -388,13 +475,14 @@ async fn refresh_grant(state: &AppState, client: &Client, form: &TokenForm) -> R
     };
     let hash = token::hash(refresh);
     let row: Option<RefreshRow> = sqlx::query_as(
-        "SELECT family, client_id, user_id, scope, auth_time, amr, expires_at, used_at, revoked_at FROM refresh_tokens WHERE token_hash = $1",
+        "SELECT family, client_id, user_id, scope, auth_time, amr, expires_at, used_at, revoked_at, resource FROM refresh_tokens WHERE token_hash = $1",
     )
     .bind(&hash)
     .fetch_optional(&state.db)
     .await
     .map_err(|_| invalid("unknown refresh token"))?;
-    let Some((family, client_id, user_id, scope, auth_time, amr, expires_at, used_at, revoked_at)) = row
+    let Some((family, client_id, user_id, scope, auth_time, amr, expires_at, used_at, revoked_at, resource)) =
+        row
     else {
         return Err(invalid("unknown refresh token"));
     };
@@ -412,6 +500,7 @@ async fn refresh_grant(state: &AppState, client: &Client, form: &TokenForm) -> R
     if expires_at <= now() {
         return Err(invalid("the refresh token expired"));
     }
+    same_resource(form, &resource)?;
     let used =
         sqlx::query("UPDATE refresh_tokens SET used_at = $1 WHERE token_hash = $2 AND used_at IS NULL")
             .bind(now())
@@ -423,7 +512,7 @@ async fn refresh_grant(state: &AppState, client: &Client, form: &TokenForm) -> R
         revoke_family(&state.db, &family).await;
         return Err(invalid("the refresh token was already used; sign in again"));
     }
-    Ok(Grant { family, client_id, user_id, scope, auth_time, amr, nonce: None })
+    Ok(Grant { family, client_id, user_id, scope, auth_time, amr, nonce: None, resource })
 }
 
 async fn token_endpoint(
@@ -449,6 +538,85 @@ async fn token_endpoint(
         Err(r) => Err(r),
     };
     result.unwrap_or_else(|r| *r)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RevokeForm {
+    #[serde(default)]
+    token: String,
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    client_secret: Option<String>,
+}
+
+/// `POST /revoke` (RFC 7009), with the same client authentication as `/token`. A refresh
+/// token ends its whole sign-in (every token of its family); an access token stops working
+/// at `/userinfo` (an API checking JWTs offline accepts one until it expires, at most 10
+/// minutes). Unknown tokens, and tokens of another client, are left alone with the same
+/// answer, so the endpoint can't be used to test tokens.
+async fn revoke(State(state): State<AppState>, headers: HeaderMap, Form(form): Form<RevokeForm>) -> Response {
+    let auth = TokenForm {
+        client_id: form.client_id.clone(),
+        client_secret: form.client_secret.clone(),
+        ..TokenForm::default()
+    };
+    let client = match authenticate(&state.db, &headers, &auth).await {
+        Ok(c) => c,
+        Err(r) => return *r,
+    };
+    if form.token.is_empty() {
+        return *oauth_error(StatusCode::BAD_REQUEST, "invalid_request", "token is required");
+    }
+    let hash = token::hash(form.token.trim());
+    let refresh: Option<(String, i64)> =
+        sqlx::query_as("SELECT family, user_id FROM refresh_tokens WHERE token_hash = $1 AND client_id = $2")
+            .bind(&hash)
+            .bind(&client.client_id)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten();
+    let revoked = if let Some((family, user_id)) = refresh {
+        revoke_family(&state.db, &family).await;
+        Some((user_id, "refresh token"))
+    } else {
+        sqlx::query_as::<_, (i64,)>(
+            "UPDATE access_tokens SET revoked_at = coalesce(revoked_at, $1) WHERE token_hash = $2 AND client_id = $3 RETURNING user_id",
+        )
+        .bind(now())
+        .bind(&hash)
+        .bind(&client.client_id)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten()
+        .map(|(user_id,)| (user_id, "access token"))
+    };
+    if let Some((user_id, what)) = revoked {
+        let login: Option<(String,)> = sqlx::query_as("SELECT login FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten();
+        let actor = login.map_or_else(|| format!("user {user_id}"), |(l,)| l);
+        halite_audit::record(
+            &state.db,
+            Event {
+                actor: &actor,
+                action: "oidc.revoke",
+                target: Some(&client.client_id),
+                outcome: Outcome::Ok,
+                address: None,
+                detail: Some(what),
+            },
+        )
+        .await;
+    }
+    let mut resp = StatusCode::OK.into_response();
+    no_store(&mut resp);
+    resp
 }
 
 /// `/userinfo`: the claims for a valid, unrevoked access token (Bearer).

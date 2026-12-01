@@ -38,6 +38,8 @@ pub struct AppState {
     pub hash_slots: Arc<tokio::sync::Semaphore>,
     /// Seals the signing keys and other stored secrets (from `<data_dir>/secret.key`).
     pub keys: Option<Arc<crate::secrets::Sealer>>,
+    /// The Android app signing in through App Links on this site, if configured.
+    pub android_app: Option<Arc<crate::config::AndroidApp>>,
 }
 
 impl AppState {
@@ -58,7 +60,15 @@ impl AppState {
             limits: Arc::default(),
             hash_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             keys: None,
+            android_app: None,
         }
+    }
+
+    /// The same state, serving App Links for this Android app.
+    #[must_use]
+    pub fn with_android_app(mut self, app: crate::config::AndroidApp) -> Self {
+        self.android_app = Some(Arc::new(app));
+        self
     }
 
     /// The same state, able to sign tokens (keys sealed with this `secret.key`).
@@ -129,6 +139,8 @@ pub fn router(state: AppState) -> Router {
     let app = halite_ui::web::asset_routes()
         .route("/", get(home))
         .route("/healthz", get(healthz))
+        .route("/.well-known/assetlinks.json", get(assetlinks))
+        .route("/app/callback", get(app_callback))
         .merge(crate::signin::routes())
         .merge(crate::account_pages::routes())
         .merge(crate::group_pages::routes())
@@ -176,6 +188,27 @@ async fn healthz(State(state): State<AppState>) -> Response {
     let health = Health::new(state.about, vec![database]);
     let code = if health.status == Status::Down { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK };
     (code, [(header::CACHE_CONTROL, "no-store")], axum::Json(health)).into_response()
+}
+
+/// Digital Asset Links: lets the configured Android app open this site's links.
+async fn assetlinks(State(state): State<AppState>) -> Response {
+    let Some(app) = &state.android_app else { return not_found().await };
+    ([(header::CACHE_CONTROL, "public, max-age=3600")], axum::Json(app.assetlinks())).into_response()
+}
+
+/// Where the app's sign-in returns. Android hands verified App Links to the app, so a
+/// browser only gets here when the app isn't installed or its link isn't verified. The
+/// page never shows the query (the one-time code).
+async fn app_callback(State(state): State<AppState>) -> Response {
+    if state.android_app.is_none() {
+        return not_found().await;
+    }
+    let body = html! {
+        h1 { "Open the Halite app" }
+        p { "This address finishes signing in to the Halite app, but the app didn't open." }
+        p.muted { "Install the app, or update it, then sign in again from the app." }
+    };
+    html_response(StatusCode::OK, halite_ui::public_page(APP, "Halite app", &body))
 }
 
 async fn not_found() -> Response {
