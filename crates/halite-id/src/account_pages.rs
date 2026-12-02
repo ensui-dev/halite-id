@@ -282,7 +282,7 @@ fn totp_form(session: &Session, secret_b32: &str, error: Option<&str>) -> Markup
     let grouped: Vec<String> =
         secret_b32.as_bytes().chunks(4).map(|c| String::from_utf8_lossy(c).into_owned()).collect();
     let uri = totp::otpauth_uri(
-        "Halite CI/CD",
+        "Halite ID",
         &session.user.login,
         &totp::base32_decode(secret_b32).unwrap_or_default(),
     );
