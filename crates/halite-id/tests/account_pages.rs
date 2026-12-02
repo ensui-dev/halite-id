@@ -102,11 +102,40 @@ fn enc(s: &str) -> String {
         .collect()
 }
 
+/// Gives the user an app's access and refresh token, as a phone app signed in would hold.
+async fn app_signed_in(pool: &sqlx::PgPool, login: &str) {
+    let id = accounts::find(pool, login).await.unwrap().id;
+    sqlx::query("INSERT INTO clients (client_id, name, kind, redirect_uris, created_at) VALUES ('phone', 'Phone', 'public', '[]', 0) ON CONFLICT DO NOTHING")
+        .execute(pool)
+        .await
+        .unwrap();
+    for sql in [
+        "INSERT INTO access_tokens (token_hash, family, client_id, user_id, scope, expires_at) VALUES ('a', 'f', 'phone', $1, 'openid', 9999999999)",
+        "INSERT INTO refresh_tokens (token_hash, family, client_id, user_id, scope, auth_time, created_at, expires_at) VALUES ('r', 'f', 'phone', $1, 'openid', 0, 0, 9999999999)",
+    ] {
+        sqlx::query(sql).bind(id).execute(pool).await.unwrap();
+    }
+}
+
+/// How many of the user's app tokens still work.
+async fn live_app_tokens(pool: &sqlx::PgPool, login: &str) -> i64 {
+    let id = accounts::find(pool, login).await.unwrap().id;
+    sqlx::query_as::<_, (i64,)>(
+        "SELECT (SELECT count(*) FROM access_tokens WHERE user_id = $1 AND revoked_at IS NULL) + (SELECT count(*) FROM refresh_tokens WHERE user_id = $1 AND revoked_at IS NULL)",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+    .0
+}
+
 #[tokio::test]
 async fn changing_the_password_needs_the_current_one_and_a_code_and_signs_out_elsewhere() {
     let s = site().await;
     let (cookie, csrf, secret) = user_with_secret(&s, "mario-f", Role::Member).await;
     let other = second_session(&s, "mario-f", &secret, step_now()).await;
+    app_signed_in(&s.pool, "mario-f").await;
     let (_, page) = get(&s, &cookie, "/account").await;
     assert!(
         page.contains("re signed in")
@@ -170,6 +199,8 @@ async fn changing_the_password_needs_the_current_one_and_a_code_and_signs_out_el
         accounts::session(&s.pool, cookie.trim_start_matches("halite_id=")).await.unwrap().is_some(),
         "this one stays"
     );
+    assert_eq!(live_app_tokens(&s.pool, "mario-f").await, 0, "apps and phones are signed out too");
+    assert!(body.contains("sessions and apps are signed out"));
     assert!(
         accounts::sign_in_password(&s.pool, "mario-f", "another long passphrase".into(), &Origin::default())
             .await
@@ -184,6 +215,7 @@ async fn changing_the_password_needs_the_current_one_and_a_code_and_signs_out_el
 async fn pairing_a_new_authenticator_replaces_the_old_one() {
     let s = site().await;
     let (cookie, csrf, old) = user_with_secret(&s, "mario-f", Role::Member).await;
+    app_signed_in(&s.pool, "mario-f").await;
     let (status, page) = get(&s, &cookie, "/account/totp").await;
     assert_eq!(status, StatusCode::OK);
     assert!(page.contains("<svg") && page.contains("otpauth://totp/"), "QR code and link shown");
@@ -196,9 +228,11 @@ async fn pairing_a_new_authenticator_replaces_the_old_one() {
     assert!(body.contains("doesn&#39;t match") || body.contains("doesn't match"));
     assert!(body.contains(&new), "the same new key is kept for another try");
     allow_reuse(&s, "mario-f").await;
-    let (status, _) =
+    let (status, body) =
         post(&s, &cookie, "/account/totp", &form(&code(&old, step_now()), &code(&new, step_now()))).await;
     assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("sessions and apps are signed out"));
+    assert_eq!(live_app_tokens(&s.pool, "mario-f").await, 0, "apps and phones are signed out too");
     // The old authenticator no longer signs in; the new one does.
     let pending =
         accounts::sign_in_password(&s.pool, "mario-f", PASS.into(), &Origin::default()).await.unwrap();
