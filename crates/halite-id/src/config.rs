@@ -23,39 +23,59 @@ pub struct Config {
     pub database_url: String,
     /// The web listener.
     pub web: WebConfig,
-    /// An Android app whose sign-in returns through an App Link on this site (e.g. the
-    /// Halite app): Halite ID then serves `/.well-known/assetlinks.json` for it and a
-    /// plain page at `/app/callback`. Optional.
+    /// The Android apps whose sign-in returns through an App Link on this site, one
+    /// `[[android_app]]` table each (e.g. Halite CI/CD's phone app): Halite ID serves
+    /// `/.well-known/assetlinks.json` for all of them and a plain page at each one's
+    /// `/app/<path>/callback`. Optional.
     #[serde(default)]
-    pub android_app: Option<AndroidApp>,
+    pub android_app: Vec<AndroidApp>,
 }
 
-/// The Android app allowed to open this site's `/app/…` links (Digital Asset Links).
+/// An Android app allowed to open this site's `/app/<path>/…` links (Digital Asset Links).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AndroidApp {
-    /// Its package name, e.g. `dev.ensui.halite`.
+    /// The name shown on its fallback page, e.g. `Halite CI/CD`.
+    pub name: String,
+    /// Its part of the callback address, `/app/<path>/callback` (a-z, 0-9, -), e.g. `cicd`.
+    pub path: String,
+    /// Its package name, e.g. `dev.ensui.halite.cicd`.
     pub package: String,
     /// The SHA-256 fingerprints of its signing certificates (`AA:BB:…`, 32 bytes).
     pub sha256_cert_fingerprints: Vec<String>,
 }
 
-impl AndroidApp {
-    /// The `assetlinks.json` document.
-    #[must_use]
-    pub fn assetlinks(&self) -> serde_json::Value {
-        serde_json::json!([{
-            "relation": ["delegate_permission/common.handle_all_urls"],
-            "target": {
-                "namespace": "android_app",
-                "package_name": self.package,
-                "sha256_cert_fingerprints": self.sha256_cert_fingerprints,
-            }
-        }])
-    }
+/// The `assetlinks.json` document: one statement per app.
+#[must_use]
+pub fn assetlinks(apps: &[AndroidApp]) -> serde_json::Value {
+    serde_json::Value::Array(
+        apps.iter()
+            .map(|app| {
+                serde_json::json!({
+                    "relation": ["delegate_permission/common.handle_all_urls"],
+                    "target": {
+                        "namespace": "android_app",
+                        "package_name": app.package,
+                        "sha256_cert_fingerprints": app.sha256_cert_fingerprints,
+                    }
+                })
+            })
+            .collect(),
+    )
+}
 
+impl AndroidApp {
     fn problems(&self) -> Vec<String> {
         let mut problems = Vec::new();
+        if self.name.trim().is_empty() || self.name.chars().count() > 60 {
+            problems.push(format!("android_app.name {:?} must be 1-60 characters", self.name));
+        }
+        if self.path.is_empty()
+            || self.path.len() > 32
+            || !self.path.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            problems.push(format!("android_app.path {:?} must be 1-32 of a-z, 0-9 and -", self.path));
+        }
         let segment = |s: &str| {
             s.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
                 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -189,8 +209,15 @@ impl Config {
         {
             problems.push(format!("web.client_ip_header {h:?} must be a header name like CF-Connecting-IP"));
         }
-        if let Some(app) = &self.android_app {
+        for (i, app) in self.android_app.iter().enumerate() {
             problems.extend(app.problems());
+            let earlier = &self.android_app[..i];
+            if earlier.iter().any(|a| a.path == app.path) {
+                problems.push(format!("two [[android_app]] tables use the path {:?}", app.path));
+            }
+            if earlier.iter().any(|a| a.package == app.package) {
+                problems.push(format!("two [[android_app]] tables use the package {:?}", app.package));
+            }
         }
         problems
     }
@@ -223,19 +250,41 @@ mod tests {
     fn an_android_app_is_checked() {
         let fp = ["CE"; 32].join(":");
         let web = "[web]\nlisten = \"127.0.0.1:1\"\npublic_url = \"https://id.example.net\"\n";
+        let app = |name: &str, path: &str, package: &str| {
+            format!(
+                "[[android_app]]\nname = \"{name}\"\npath = \"{path}\"\npackage = \"{package}\"\nsha256_cert_fingerprints = [\"{fp}\"]\n"
+            )
+        };
         let good = Config::parse(&format!(
-            "{web}[android_app]\npackage = \"dev.ensui.halite\"\nsha256_cert_fingerprints = [\"{fp}\"]\n"
+            "{web}{}{}",
+            app("Halite CI/CD", "cicd", "dev.ensui.halite.cicd"),
+            app("Halite Vault", "vault", "dev.ensui.halite.vault")
         ))
         .unwrap();
         assert_eq!(good.validate(), Vec::<String>::new());
-        let doc = good.android_app.unwrap().assetlinks();
-        assert_eq!(doc[0]["target"]["package_name"], "dev.ensui.halite");
+        let doc = assetlinks(&good.android_app);
+        assert_eq!(doc[0]["target"]["package_name"], "dev.ensui.halite.cicd");
+        assert_eq!(doc[1]["target"]["package_name"], "dev.ensui.halite.vault");
         assert_eq!(doc[0]["relation"][0], "delegate_permission/common.handle_all_urls");
         let bad = Config::parse(&format!(
-            "{web}[android_app]\npackage = \"halite\"\nsha256_cert_fingerprints = [\"ce:d0\"]\n"
+            "{web}[[android_app]]\nname = \"\"\npath = \"CI\"\npackage = \"halite\"\nsha256_cert_fingerprints = [\"ce:d0\"]\n"
         ))
         .unwrap();
         let all = bad.validate().join("\n");
-        assert!(all.contains("package name") && all.contains("uppercase hex"), "{all}");
+        assert!(
+            all.contains("package name")
+                && all.contains("uppercase hex")
+                && all.contains("path")
+                && all.contains("name"),
+            "{all}"
+        );
+        let twice = Config::parse(&format!(
+            "{web}{}{}",
+            app("A", "cicd", "dev.ensui.a"),
+            app("B", "cicd", "dev.ensui.a")
+        ))
+        .unwrap();
+        let all = twice.validate().join("\n");
+        assert!(all.contains("the path \"cicd\"") && all.contains("the package"), "{all}");
     }
 }

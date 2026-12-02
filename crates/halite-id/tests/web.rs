@@ -67,7 +67,7 @@ async fn posts_from_other_sites_are_refused() {
 #[tokio::test]
 async fn app_links_are_served_only_for_a_configured_android_app() {
     let (plain, _dir) = app().await;
-    for uri in ["/.well-known/assetlinks.json", "/app/callback"] {
+    for uri in ["/.well-known/assetlinks.json", "/app/cicd/callback"] {
         let resp = plain.clone().oneshot(Request::get(uri).body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri} without [android_app]");
     }
@@ -77,10 +77,20 @@ async fn app_links_are_served_only_for_a_configured_android_app() {
     let fingerprint = ["CE"; 32].join(":");
     let app = router(
         AppState::new(pool, About::new("halite-id", "0.1.0"), "https://id.example.net", None)
-            .with_android_app(halite_id::config::AndroidApp {
-                package: "dev.ensui.halite".into(),
-                sha256_cert_fingerprints: vec![fingerprint.clone()],
-            }),
+            .with_android_apps(vec![
+                halite_id::config::AndroidApp {
+                    name: "Halite CI/CD".into(),
+                    path: "cicd".into(),
+                    package: "dev.ensui.halite.cicd".into(),
+                    sha256_cert_fingerprints: vec![fingerprint.clone()],
+                },
+                halite_id::config::AndroidApp {
+                    name: "Halite Vault".into(),
+                    path: "vault".into(),
+                    package: "dev.ensui.halite.vault".into(),
+                    sha256_cert_fingerprints: vec![fingerprint.clone()],
+                },
+            ]),
     );
     let resp = app
         .clone()
@@ -93,14 +103,22 @@ async fn app_links_are_served_only_for_a_configured_android_app() {
         serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(doc[0]["target"]["sha256_cert_fingerprints"][0], fingerprint.as_str());
     assert_eq!(doc[0]["target"]["namespace"], "android_app");
+    assert_eq!(
+        (&doc[0]["target"]["package_name"], &doc[1]["target"]["package_name"]),
+        (&serde_json::json!("dev.ensui.halite.cicd"), &serde_json::json!("dev.ensui.halite.vault"))
+    );
 
     let resp = app
         .clone()
-        .oneshot(Request::get("/app/callback?code=hco_secret&state=s").body(Body::empty()).unwrap())
+        .oneshot(Request::get("/app/cicd/callback?code=hco_secret&state=s").body(Body::empty()).unwrap())
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
     let page = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
-    assert!(page.contains("Open the Halite app") && !page.contains("hco_secret"), "{page}");
+    assert!(page.contains("Open the Halite CI/CD app") && !page.contains("hco_secret"), "{page}");
+    for unknown in ["/app/callback", "/app/projects/callback"] {
+        let resp = app.clone().oneshot(Request::get(unknown).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{unknown}");
+    }
 }
