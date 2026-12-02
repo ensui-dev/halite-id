@@ -136,7 +136,16 @@ async fn changing_the_password_needs_the_current_one_and_a_code_and_signs_out_el
     let (cookie, csrf, secret) = user_with_secret(&s, "mario-f", Role::Member).await;
     let other = second_session(&s, "mario-f", &secret, step_now()).await;
     app_signed_in(&s.pool, "mario-f").await;
+    halite_id::clients::set_device_keys_url(
+        &s.pool,
+        "phone",
+        Some("https://cicd.example.net/account#phones"),
+        Some("deploy"),
+    )
+    .await
+    .unwrap();
     let (_, page) = get(&s, &cookie, "/account").await;
+    assert!(!page.contains("Review phones"), "only after a change");
     assert!(
         page.contains("re signed in")
             && page.contains("this one")
@@ -202,6 +211,12 @@ async fn changing_the_password_needs_the_current_one_and_a_code_and_signs_out_el
     assert_eq!(live_app_tokens(&s.pool, "mario-f").await, 0, "apps and phones are signed out too");
     assert!(body.contains("sessions and apps are signed out"));
     assert!(
+        body.contains(
+            r#"<a href="https://cicd.example.net/account#phones">Review phones that can deploy</a>"#
+        ),
+        "device keys survive the change, so the confirmation points to them: {body}"
+    );
+    assert!(
         accounts::sign_in_password(&s.pool, "mario-f", "another long passphrase".into(), &Origin::default())
             .await
             .is_ok()
@@ -237,6 +252,7 @@ async fn pairing_a_new_authenticator_replaces_the_old_one() {
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("sessions and apps are signed out"));
     assert_eq!(live_app_tokens(&s.pool, "mario-f").await, 0, "apps and phones are signed out too");
+    assert!(!body.contains("Review phones"), "no app lists phones, so no link (suite D44)");
     // The old authenticator no longer signs in; the new one does.
     let pending =
         accounts::sign_in_password(&s.pool, "mario-f", PASS.into(), &Origin::default()).await.unwrap();

@@ -105,6 +105,7 @@ async fn account_body(
     session: &Session,
     cookie: &str,
     message: Option<(Tone, &str)>,
+    phones: &[crate::clients::Client],
 ) -> Markup {
     let recovery_left = crate::recovery::remaining(&state.db, session.user.id).await.unwrap_or(0);
     let passkeys = crate::passkeys::list(&state.db, session.user.id).await.unwrap_or_default();
@@ -114,7 +115,18 @@ async fn account_body(
     html! {
         h1 { "Your account" }
         @if let Some((tone, text)) = message {
-            p class=(if tone == Tone::Good { "notice" } else { "error" }) role=(if tone == Tone::Good { "status" } else { "alert" }) { (text) }
+            p class=(if tone == Tone::Good { "notice" } else { "error" }) role=(if tone == Tone::Good { "status" } else { "alert" }) {
+                (text)
+                // Device keys survive the change: point to where an unknown phone can be removed.
+                @for app in phones {
+                    @if let Some(url) = &app.device_keys_url {
+                        " " a href=(url) {
+                            @if let Some(verb) = &app.device_keys_verb { "Review phones that can " (verb) }
+                            @else { "Review phones in " (app.name) }
+                        }
+                    }
+                }
+            }
         }
         p { "Signed in as " strong { (session.user.login) } " (" (session.user.role) ")." }
         (ui::card("Change your password", &html! {
@@ -130,7 +142,7 @@ async fn account_body(
                 input #code name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required;
                 button type="submit" { "Change password" }
             }
-            p.muted { "Your other sessions and apps are signed out." }
+            p.muted { "Your other sessions and apps are signed out within 10 minutes." }
         }))
         (ui::card("Your profile", &html! {
             form method="post" action="/account/profile" {
@@ -191,8 +203,18 @@ async fn page_with(
     message: Option<(Tone, &str)>,
 ) -> Response {
     let cookie = signin::cookie_value(headers, state.https).unwrap_or_default();
-    let body = account_body(state, session, &cookie, message).await;
+    let body = account_body(state, session, &cookie, message, &[]).await;
     html_response(status, ui::app_page("Your account", session, Nav::Account, &body))
+}
+
+/// The account page after a password or authenticator change: the confirmation links to
+/// each installed app's list of phones that can act for the person (device keys keep
+/// working after the change, so an unknown phone can be removed there).
+async fn changed_page(state: &AppState, headers: &HeaderMap, session: &Session, text: &str) -> Response {
+    let cookie = signin::cookie_value(headers, state.https).unwrap_or_default();
+    let phones = crate::clients::with_device_keys(&state.db).await.unwrap_or_default();
+    let body = account_body(state, session, &cookie, Some((Tone::Good, text)), &phones).await;
+    html_response(StatusCode::OK, ui::app_page("Your account", session, Nav::Account, &body))
 }
 
 async fn account(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -252,12 +274,11 @@ async fn change_password(
     match result {
         Ok(()) => {
             record(&state, &login, "account.password", Some(&login), Outcome::Ok, &origin).await;
-            page_with(
+            changed_page(
                 &state,
                 &headers,
                 &session,
-                StatusCode::OK,
-                Some((Tone::Good, "Password changed. Your other sessions and apps are signed out.")),
+                "Password changed. Your other sessions and apps are signed out within 10 minutes.",
             )
             .await
         }
@@ -378,7 +399,7 @@ async fn replace_totp(
     match result {
         Ok(()) => {
             record(&state, &login, "account.totp", Some(&login), Outcome::Ok, &origin).await;
-            page_with(&state, &headers, &session, StatusCode::OK, Some((Tone::Good, "New authenticator paired. The old one no longer works, and your other sessions and apps are signed out."))).await
+            changed_page(&state, &headers, &session, "New authenticator paired. The old one no longer works, and your other sessions and apps are signed out within 10 minutes.").await
         }
         Err(AccountError::BadCode) => {
             again("The code from the new authenticator doesn't match; check its clock and try the next code.")
