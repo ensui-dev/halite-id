@@ -49,6 +49,9 @@ pub struct Client {
     /// Where this app lists the phones that can act for a person (device keys, suite D40),
     /// linked after a password or authenticator change.
     pub device_keys_url: Option<String>,
+    /// What those phones can do, as a verb (`deploy`): the link reads "Review phones that
+    /// can deploy".
+    pub device_keys_verb: Option<String>,
 }
 
 /// A client operation failed.
@@ -188,13 +191,12 @@ pub async fn remove(pool: &PgPool, client_id: &str) -> Result<bool, ClientError>
         == 1)
 }
 
-type Row = (String, String, String, String, bool, Option<i64>, String, String);
+type Row = (String, String, String, String, bool, Option<i64>, String, String, String);
 
-const COLUMNS: &str =
-    "client_id, name, kind, redirect_uris, first_party, disabled_at, resource, device_keys_url";
+const COLUMNS: &str = "client_id, name, kind, redirect_uris, first_party, disabled_at, resource, device_keys_url, device_keys_verb";
 
 fn from_row(
-    (client_id, name, kind, uris, first_party, disabled_at, resource, device_keys_url): Row,
+    (client_id, name, kind, uris, first_party, disabled_at, resource, device_keys_url, device_keys_verb): Row,
 ) -> Client {
     Client {
         client_id,
@@ -205,6 +207,7 @@ fn from_row(
         disabled: disabled_at.is_some(),
         resource: Some(resource).filter(|r| !r.is_empty()),
         device_keys_url: Some(device_keys_url).filter(|u| !u.is_empty()),
+        device_keys_verb: Some(device_keys_verb).filter(|l| !l.is_empty()),
     }
 }
 
@@ -298,26 +301,49 @@ pub fn valid_page_url(url: &str) -> bool {
     })
 }
 
-/// Sets where a client lists the phones that can act for a person, or none (`None`).
+/// Whether a verb for "Review phones that can <verb>" is acceptable: 1–30 lower-case
+/// letters and single spaces (e.g. `deploy`, `approve sign-ins` isn't: no hyphens).
+#[must_use]
+pub fn valid_verb(verb: &str) -> bool {
+    (1..=30).contains(&verb.len())
+        && verb.chars().all(|c| c.is_ascii_lowercase() || c == ' ')
+        && !verb.starts_with(' ')
+        && !verb.ends_with(' ')
+        && !verb.contains("  ")
+}
+
+/// Sets where a client lists the phones that can act for a person and what they can do
+/// (a verb; `None`: the link reads "Review phones in <name>"), or no link (`url` `None`).
 ///
 /// # Errors
-/// [`ClientError::Invalid`] for an unacceptable URL, [`ClientError::NotFound`], or the
-/// database error.
+/// [`ClientError::Invalid`] for an unacceptable URL or verb, [`ClientError::NotFound`], or
+/// the database error.
 pub async fn set_device_keys_url(
     pool: &PgPool,
     client_id: &str,
     url: Option<&str>,
+    verb: Option<&str>,
 ) -> Result<(), ClientError> {
     if let Some(u) = url
         && !valid_page_url(u)
     {
         return Err(ClientError::Invalid(format!("{u:?} isn't an acceptable link (https://host/…)")));
     }
-    let updated = sqlx::query("UPDATE clients SET device_keys_url = $1 WHERE client_id = $2")
-        .bind(url.unwrap_or(""))
-        .bind(client_id)
-        .execute(pool)
-        .await?;
+    if let Some(v) = verb
+        && !valid_verb(v)
+    {
+        return Err(ClientError::Invalid(format!(
+            "{v:?} isn't an acceptable verb (lower-case letters and spaces, e.g. deploy)"
+        )));
+    }
+    let verb = if url.is_some() { verb.unwrap_or("") } else { "" };
+    let updated =
+        sqlx::query("UPDATE clients SET device_keys_url = $1, device_keys_verb = $2 WHERE client_id = $3")
+            .bind(url.unwrap_or(""))
+            .bind(verb)
+            .bind(client_id)
+            .execute(pool)
+            .await?;
     if updated.rows_affected() == 0 { Err(ClientError::NotFound(client_id.to_owned())) } else { Ok(()) }
 }
 
@@ -394,6 +420,16 @@ mod tests {
             "ftp://x.y/z",
         ] {
             assert!(!valid_redirect(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn verbs() {
+        for ok in ["deploy", "approve sign ins"] {
+            assert!(valid_verb(ok), "{ok}");
+        }
+        for bad in ["", "Deploy", "deploy ", "a  b", "approve sign-ins", "deploy<b>", &"a".repeat(31)] {
+            assert!(!valid_verb(bad), "{bad}");
         }
     }
 

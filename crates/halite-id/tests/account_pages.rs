@@ -140,6 +140,7 @@ async fn changing_the_password_needs_the_current_one_and_a_code_and_signs_out_el
         &s.pool,
         "phone",
         Some("https://cicd.example.net/account#phones"),
+        Some("deploy"),
     )
     .await
     .unwrap();

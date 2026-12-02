@@ -20,8 +20,9 @@
 //! - `halite-id client secret <id>` (a new secret), `client remove <id>`, `client list`
 //! - `halite-id client resource <id> <https://…>|--none`: make a client an API that
 //!   first-party apps may ask access tokens for (RFC 8707), e.g. Halite CI/CD
-//! - `halite-id client device-keys-url <id> <https://…>|--none`: where the app lists the
-//!   phones that can act for a person, linked after a password or authenticator change
+//! - `halite-id client device-keys-url <id> <https://…> [--verb VERB]|--none`: where the
+//!   app lists the phones that can act for a person and what they can do ("Review phones
+//!   that can deploy"), linked after a password or authenticator change
 //! - `halite-id keys rotate`: a new ID-token signing key (the old one stays published 48 h)
 //! - `halite-id app role set <client> <role> [--group G…] [--approval auto|admin]`: declare
 //!   an app's role, granted by those groups, applying at once (`auto`, the default) or after
@@ -91,7 +92,7 @@ enum AdminAction {
     ClientRemove(String),
     ClientList,
     ClientResource { id: String, resource: Option<String> },
-    ClientDeviceKeysUrl { id: String, url: Option<String> },
+    ClientDeviceKeysUrl { id: String, url: Option<String>, verb: Option<String> },
     KeysRotate,
     AppRoleSet { client: String, role: String, groups: Vec<String>, approval: Approval },
     AppRoleRemove { client: String, role: String },
@@ -213,7 +214,12 @@ fn admin_action(args: &[String]) -> Option<AdminAction> {
             AdminAction::ClientResource { id: s(id), resource: (r != "--none").then(|| s(r)) }
         }
         [c, a, id, u] if c == "client" && a == "device-keys-url" => {
-            AdminAction::ClientDeviceKeysUrl { id: s(id), url: (u != "--none").then(|| s(u)) }
+            AdminAction::ClientDeviceKeysUrl { id: s(id), url: (u != "--none").then(|| s(u)), verb: None }
+        }
+        [c, a, id, url, flag, verb]
+            if c == "client" && a == "device-keys-url" && flag == "--verb" && url != "--none" =>
+        {
+            AdminAction::ClientDeviceKeysUrl { id: s(id), url: Some(s(url)), verb: Some(s(verb)) }
         }
         [c, a] if c == "keys" && a == "rotate" => AdminAction::KeysRotate,
         [c, r, a, client, role, rest @ ..] if c == "app" && r == "role" && a == "set" => {
@@ -291,7 +297,7 @@ fn usage() -> String {
          {0} client add <id> --name NAME --redirect URI [--redirect URI…] [--public] [--first-party] [--config PATH]\n       \
          {0} client secret|remove <id> [--config PATH]\n       {0} client list [--config PATH]\n       \
          {0} client resource <id> <https://…>|--none [--config PATH]\n       \
-         {0} client device-keys-url <id> <https://…>|--none [--config PATH]\n       \
+         {0} client device-keys-url <id> <https://…> [--verb VERB]|--none [--config PATH]\n       \
          {0} keys rotate [--config PATH]\n       \
          {0} app role set <client> <role> [--group G…] [--approval auto|admin] [--config PATH]\n       \
          {0} app role remove <client> <role> [--config PATH]\n       {0} app roles <client> [--config PATH]\n       \
@@ -579,8 +585,8 @@ async fn client_admin(pool: &sqlx::PgPool, action: AdminAction) -> Result<(), St
                 None => println!("Client {id} is no longer an API."),
             }
         }
-        AdminAction::ClientDeviceKeysUrl { id, url } => {
-            clients::set_device_keys_url(pool, &id, url.as_deref()).await.map_err(e)?;
+        AdminAction::ClientDeviceKeysUrl { id, url, verb } => {
+            clients::set_device_keys_url(pool, &id, url.as_deref(), verb.as_deref()).await.map_err(e)?;
             audit_cli(pool, "client.device_keys_url", &id, Some(url.as_deref().unwrap_or("none"))).await;
             match url {
                 Some(u) => println!(

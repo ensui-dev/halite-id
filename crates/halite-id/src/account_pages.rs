@@ -121,8 +121,8 @@ async fn account_body(
                 @for app in phones {
                     @if let Some(url) = &app.device_keys_url {
                         " " a href=(url) {
-                            @if phones.len() == 1 { "Review phones that can deploy" }
-                            @else { "Review phones that can act in " (app.name) }
+                            @if let Some(verb) = &app.device_keys_verb { "Review phones that can " (verb) }
+                            @else { "Review phones in " (app.name) }
                         }
                     }
                 }
