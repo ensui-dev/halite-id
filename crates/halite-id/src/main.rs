@@ -365,8 +365,8 @@ async fn serve(config: Config) -> Result<(), String> {
     let mut state =
         AppState::new(pool.clone(), ABOUT, &config.web.public_url, config.web.client_ip_header.as_deref())
             .with_keys(std::sync::Arc::new(keys));
-    if let Some(android) = config.android_app.clone() {
-        state = state.with_android_app(android);
+    if !config.android_app.is_empty() {
+        state = state.with_android_apps(config.android_app.clone());
     }
     let app = router(state);
     info!("{ABOUT}: on http://{} (public {})", config.web.listen, config.web.public_url);

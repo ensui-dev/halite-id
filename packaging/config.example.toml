@@ -22,13 +22,16 @@ public_url = "https://halite-id.example.net"
 # Behind Cloudflare, the client's real address comes in this header.
 client_ip_header = "CF-Connecting-IP"
 
-# Optional: the Halite app (Android) signs in through an App Link to
-# https://<this site>/app/callback. Halite ID then serves /.well-known/assetlinks.json for
-# it, with the SHA-256 fingerprints of the app's signing certificates. Register the app with:
-#   halite-id client add halite-app --name "Halite app" --public --first-party \
-#     --redirect https://<this site>/app/callback
+# Optional: phone apps (Android) sign in through an App Link to
+# https://<this site>/app/<path>/callback, one [[android_app]] table each. Halite ID serves
+# /.well-known/assetlinks.json for all of them, with the SHA-256 fingerprints of each app's
+# signing certificates. Register each app as a client, e.g.:
+#   halite-id client add halite-cicd-android --name "Halite CI/CD" --public --first-party \
+#     --redirect https://<this site>/app/cicd/callback
 # and make Halite CI/CD an API the app may get access tokens for (its public URL):
 #   halite-id client resource <cicd client id> https://halite-cicd.example.net
-# [android_app]
-# package = "dev.ensui.halite"
+# [[android_app]]
+# name = "Halite CI/CD"
+# path = "cicd"
+# package = "dev.ensui.halite.cicd"
 # sha256_cert_fingerprints = ["AB:CD:…"]

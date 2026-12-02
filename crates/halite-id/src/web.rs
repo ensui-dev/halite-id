@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderName, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::get;
@@ -38,8 +38,8 @@ pub struct AppState {
     pub hash_slots: Arc<tokio::sync::Semaphore>,
     /// Seals the signing keys and other stored secrets (from `<data_dir>/secret.key`).
     pub keys: Option<Arc<crate::secrets::Sealer>>,
-    /// The Android app signing in through App Links on this site, if configured.
-    pub android_app: Option<Arc<crate::config::AndroidApp>>,
+    /// The Android apps signing in through App Links on this site.
+    pub android_apps: Arc<Vec<crate::config::AndroidApp>>,
 }
 
 impl AppState {
@@ -60,14 +60,14 @@ impl AppState {
             limits: Arc::default(),
             hash_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             keys: None,
-            android_app: None,
+            android_apps: Arc::new(Vec::new()),
         }
     }
 
-    /// The same state, serving App Links for this Android app.
+    /// The same state, serving App Links for these Android apps.
     #[must_use]
-    pub fn with_android_app(mut self, app: crate::config::AndroidApp) -> Self {
-        self.android_app = Some(Arc::new(app));
+    pub fn with_android_apps(mut self, apps: Vec<crate::config::AndroidApp>) -> Self {
+        self.android_apps = Arc::new(apps);
         self
     }
 
@@ -140,7 +140,7 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(home))
         .route("/healthz", get(healthz))
         .route("/.well-known/assetlinks.json", get(assetlinks))
-        .route("/app/callback", get(app_callback))
+        .route("/app/{path}/callback", get(app_callback))
         .merge(crate::signin::routes())
         .merge(crate::account_pages::routes())
         .merge(crate::group_pages::routes())
@@ -190,25 +190,31 @@ async fn healthz(State(state): State<AppState>) -> Response {
     (code, [(header::CACHE_CONTROL, "no-store")], axum::Json(health)).into_response()
 }
 
-/// Digital Asset Links: lets the configured Android app open this site's links.
+/// Digital Asset Links: lets the configured Android apps open this site's links.
 async fn assetlinks(State(state): State<AppState>) -> Response {
-    let Some(app) = &state.android_app else { return not_found().await };
-    ([(header::CACHE_CONTROL, "public, max-age=3600")], axum::Json(app.assetlinks())).into_response()
+    if state.android_apps.is_empty() {
+        return not_found().await;
+    }
+    (
+        [(header::CACHE_CONTROL, "public, max-age=3600")],
+        axum::Json(crate::config::assetlinks(&state.android_apps)),
+    )
+        .into_response()
 }
 
 /// Where the app's sign-in returns. Android hands verified App Links to the app, so a
 /// browser only gets here when the app isn't installed or its link isn't verified. The
 /// page never shows the query (the one-time code).
-async fn app_callback(State(state): State<AppState>) -> Response {
-    if state.android_app.is_none() {
+async fn app_callback(State(state): State<AppState>, Path(path): Path<String>) -> Response {
+    let Some(app) = state.android_apps.iter().find(|a| a.path == path) else {
         return not_found().await;
-    }
+    };
     let body = html! {
-        h1 { "Open the Halite app" }
-        p { "This address finishes signing in to the Halite app, but the app didn't open." }
+        h1 { "Open the " (app.name) " app" }
+        p { "This address finishes signing in to the " (app.name) " app on your phone, but the app didn't open." }
         p.muted { "Install the app, or update it, then sign in again from the app." }
     };
-    html_response(StatusCode::OK, halite_ui::public_page(APP, "Halite app", &body))
+    html_response(StatusCode::OK, halite_ui::public_page(APP, &app.name, &body))
 }
 
 async fn not_found() -> Response {
