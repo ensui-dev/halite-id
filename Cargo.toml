@@ -4,7 +4,7 @@ members = ["crates/halite-id"]
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -12,11 +12,11 @@ repository = "https://github.com/ensui-dev/halite-id"
 publish = false
 
 [workspace.dependencies]
-halite-auth = { git = "https://github.com/ensui-dev/halite-common", tag = "v0.4.0" }
-halite-audit = { git = "https://github.com/ensui-dev/halite-common", tag = "v0.4.0" }
-halite-core = { git = "https://github.com/ensui-dev/halite-common", tag = "v0.4.0" }
-halite-ui = { git = "https://github.com/ensui-dev/halite-common", tag = "v0.4.0" }
-halite-db = { git = "https://github.com/ensui-dev/halite-common", tag = "v0.4.0" }
+halite-auth = { git = "https://github.com/ensui-dev/halite-common", tag = "v0.5.0" }
+halite-audit = { git = "https://github.com/ensui-dev/halite-common", tag = "v0.5.0" }
+halite-core = { git = "https://github.com/ensui-dev/halite-common", tag = "v0.5.0" }
+halite-ui = { git = "https://github.com/ensui-dev/halite-common", tag = "v0.5.0" }
+halite-db = { git = "https://github.com/ensui-dev/halite-common", tag = "v0.5.0" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"
