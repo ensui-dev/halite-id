@@ -46,6 +46,9 @@ pub struct Client {
     /// CI/CD's `https://halite-cicd.example.net`): first-party apps may ask for access
     /// tokens for it, carrying the person's roles in this client.
     pub resource: Option<String>,
+    /// Where this app lists the phones that can act for a person (device keys, suite D40),
+    /// linked after a password or authenticator change.
+    pub device_keys_url: Option<String>,
 }
 
 /// A client operation failed.
@@ -185,11 +188,14 @@ pub async fn remove(pool: &PgPool, client_id: &str) -> Result<bool, ClientError>
         == 1)
 }
 
-type Row = (String, String, String, String, bool, Option<i64>, String);
+type Row = (String, String, String, String, bool, Option<i64>, String, String);
 
-const COLUMNS: &str = "client_id, name, kind, redirect_uris, first_party, disabled_at, resource";
+const COLUMNS: &str =
+    "client_id, name, kind, redirect_uris, first_party, disabled_at, resource, device_keys_url";
 
-fn from_row((client_id, name, kind, uris, first_party, disabled_at, resource): Row) -> Client {
+fn from_row(
+    (client_id, name, kind, uris, first_party, disabled_at, resource, device_keys_url): Row,
+) -> Client {
     Client {
         client_id,
         name,
@@ -198,6 +204,7 @@ fn from_row((client_id, name, kind, uris, first_party, disabled_at, resource): R
         first_party,
         disabled: disabled_at.is_some(),
         resource: Some(resource).filter(|r| !r.is_empty()),
+        device_keys_url: Some(device_keys_url).filter(|u| !u.is_empty()),
     }
 }
 
@@ -276,6 +283,57 @@ pub async fn set_resource(pool: &PgPool, client_id: &str, resource: Option<&str>
     }
 }
 
+/// Whether a link to an app's page is acceptable: an absolute `https://host…` URL (or
+/// `http://localhost…` for testing), at most 300 characters, no spaces or control characters.
+#[must_use]
+pub fn valid_page_url(url: &str) -> bool {
+    let rest = url.strip_prefix("https://").or_else(|| {
+        url.strip_prefix("http://").filter(|r| r.starts_with("localhost") || r.starts_with("127.0.0.1"))
+    });
+    rest.is_some_and(|r| {
+        url.len() <= 300
+            && !r.is_empty()
+            && !r.starts_with(['/', '?', '#'])
+            && !url.chars().any(|c| c.is_whitespace() || c.is_control() || c == '"' || c == '<' || c == '>')
+    })
+}
+
+/// Sets where a client lists the phones that can act for a person, or none (`None`).
+///
+/// # Errors
+/// [`ClientError::Invalid`] for an unacceptable URL, [`ClientError::NotFound`], or the
+/// database error.
+pub async fn set_device_keys_url(
+    pool: &PgPool,
+    client_id: &str,
+    url: Option<&str>,
+) -> Result<(), ClientError> {
+    if let Some(u) = url
+        && !valid_page_url(u)
+    {
+        return Err(ClientError::Invalid(format!("{u:?} isn't an acceptable link (https://host/…)")));
+    }
+    let updated = sqlx::query("UPDATE clients SET device_keys_url = $1 WHERE client_id = $2")
+        .bind(url.unwrap_or(""))
+        .bind(client_id)
+        .execute(pool)
+        .await?;
+    if updated.rows_affected() == 0 { Err(ClientError::NotFound(client_id.to_owned())) } else { Ok(()) }
+}
+
+/// The enabled clients that list phones able to act for a person, by name.
+///
+/// # Errors
+/// The database error.
+pub async fn with_device_keys(pool: &PgPool) -> Result<Vec<Client>, ClientError> {
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM clients WHERE device_keys_url <> '' AND disabled_at IS NULL ORDER BY name"
+    )))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(from_row).collect())
+}
+
 /// Every client, by ID.
 ///
 /// # Errors
@@ -336,6 +394,24 @@ mod tests {
             "ftp://x.y/z",
         ] {
             assert!(!valid_redirect(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn page_links() {
+        for ok in ["https://halite-cicd.example.net/account#phones", "http://localhost:8080/account"] {
+            assert!(valid_page_url(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "javascript:alert(1)",
+            "http://example.net/account",
+            "https:///account",
+            "https://a b",
+            "https://example.net/\"onclick",
+            "//example.net",
+        ] {
+            assert!(!valid_page_url(bad), "{bad}");
         }
     }
 
