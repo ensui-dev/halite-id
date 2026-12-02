@@ -1,6 +1,6 @@
 //! Account pages: your own password, authenticator and sessions (everyone), and user
 //! management (admins). Changes to your own account need your current password and a
-//! code; each change ends your other sessions and is audited.
+//! code; each change ends your other sessions, signs out apps, and is audited.
 
 use axum::Form;
 use axum::Router;
@@ -130,7 +130,7 @@ async fn account_body(
                 input #code name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required;
                 button type="submit" { "Change password" }
             }
-            p.muted { "Your other sessions are signed out." }
+            p.muted { "Your other sessions and apps are signed out." }
         }))
         (ui::card("Your profile", &html! {
             form method="post" action="/account/profile" {
@@ -257,7 +257,7 @@ async fn change_password(
                 &headers,
                 &session,
                 StatusCode::OK,
-                Some((Tone::Good, "Password changed; your other sessions are signed out.")),
+                Some((Tone::Good, "Password changed. Your other sessions and apps are signed out.")),
             )
             .await
         }
@@ -378,7 +378,7 @@ async fn replace_totp(
     match result {
         Ok(()) => {
             record(&state, &login, "account.totp", Some(&login), Outcome::Ok, &origin).await;
-            page_with(&state, &headers, &session, StatusCode::OK, Some((Tone::Good, "New authenticator paired; the old one no longer works and your other sessions are signed out."))).await
+            page_with(&state, &headers, &session, StatusCode::OK, Some((Tone::Good, "New authenticator paired. The old one no longer works, and your other sessions and apps are signed out."))).await
         }
         Err(AccountError::BadCode) => {
             again("The code from the new authenticator doesn't match; check its clock and try the next code.")

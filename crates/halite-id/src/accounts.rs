@@ -283,14 +283,21 @@ pub async fn reset(pool: &PgPool, login: &str) -> Result<String, AccountError> {
     ] {
         sqlx::query(statement).bind(user.id).execute(&mut *tx).await?;
     }
+    revoke_app_tokens(&mut tx, user.id).await?;
+    tx.commit().await?;
+    setup_link(pool, login).await
+}
+
+/// Revokes every token apps hold for a user (access and refresh tokens), so apps and phones
+/// must sign in again. JWT access tokens can't be revoked and end within their 10 minutes.
+async fn revoke_app_tokens(tx: &mut sqlx::PgConnection, user_id: i64) -> Result<(), sqlx::Error> {
     for statement in [
         "UPDATE access_tokens SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL",
         "UPDATE refresh_tokens SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL",
     ] {
-        sqlx::query(statement).bind(now()).bind(user.id).execute(&mut *tx).await?;
+        sqlx::query(statement).bind(now()).bind(user_id).execute(&mut *tx).await?;
     }
-    tx.commit().await?;
-    setup_link(pool, login).await
+    Ok(())
 }
 
 async fn setup_link(pool: &PgPool, login: &str) -> Result<String, AccountError> {
@@ -750,8 +757,8 @@ pub async fn reauthenticate(
     if used.rows_affected() == 1 { Ok(()) } else { Err(AccountError::SignIn) }
 }
 
-/// Changes a user's password after checking the current one and a code, and ends their
-/// other sessions (`keep` is the current session's cookie value).
+/// Changes a user's password after checking the current one and a code, ends their other
+/// sessions (`keep` is the current session's cookie value) and revokes apps' tokens.
 ///
 /// # Errors
 /// [`AccountError::SignIn`] (wrong password or code) or [`AccountError::Password`].
@@ -781,6 +788,7 @@ pub async fn change_password(
         .bind(token::hash(keep))
         .execute(&mut *tx)
         .await?;
+    revoke_app_tokens(&mut tx, user_id).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -816,6 +824,7 @@ pub async fn replace_totp(
         .bind(token::hash(keep))
         .execute(&mut *tx)
         .await?;
+    revoke_app_tokens(&mut tx, user_id).await?;
     tx.commit().await?;
     Ok(())
 }
