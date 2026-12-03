@@ -24,7 +24,7 @@ pub struct Config {
     /// The web listener.
     pub web: WebConfig,
     /// The Android apps whose sign-in returns through an App Link on this site, one
-    /// `[[android_app]]` table each (e.g. Halite CI/CD's phone app): Halite ID serves
+    /// `[[android_app]]` table each (e.g. Halite Deploy's phone app): Halite ID serves
     /// `/.well-known/assetlinks.json` for all of them and a plain page at each one's
     /// `/app/<path>/callback`. Optional.
     #[serde(default)]
@@ -35,11 +35,11 @@ pub struct Config {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AndroidApp {
-    /// The name shown on its fallback page, e.g. `Halite CI/CD`.
+    /// The name shown on its fallback page, e.g. `Halite Deploy`.
     pub name: String,
-    /// Its part of the callback address, `/app/<path>/callback` (a-z, 0-9, -), e.g. `cicd`.
+    /// Its part of the callback address, `/app/<path>/callback` (a-z, 0-9, -), e.g. `deploy`.
     pub path: String,
-    /// Its package name, e.g. `dev.ensui.halite.cicd`.
+    /// Its package name, e.g. `dev.ensui.halite.deploy`.
     pub package: String,
     /// The SHA-256 fingerprints of its signing certificates (`AA:BB:…`, 32 bytes).
     pub sha256_cert_fingerprints: Vec<String>,
@@ -257,13 +257,13 @@ mod tests {
         };
         let good = Config::parse(&format!(
             "{web}{}{}",
-            app("Halite CI/CD", "cicd", "dev.ensui.halite.cicd"),
+            app("Halite Deploy", "deploy", "dev.ensui.halite.deploy"),
             app("Halite Vault", "vault", "dev.ensui.halite.vault")
         ))
         .unwrap();
         assert_eq!(good.validate(), Vec::<String>::new());
         let doc = assetlinks(&good.android_app);
-        assert_eq!(doc[0]["target"]["package_name"], "dev.ensui.halite.cicd");
+        assert_eq!(doc[0]["target"]["package_name"], "dev.ensui.halite.deploy");
         assert_eq!(doc[1]["target"]["package_name"], "dev.ensui.halite.vault");
         assert_eq!(doc[0]["relation"][0], "delegate_permission/common.handle_all_urls");
         let bad = Config::parse(&format!(
@@ -280,11 +280,11 @@ mod tests {
         );
         let twice = Config::parse(&format!(
             "{web}{}{}",
-            app("A", "cicd", "dev.ensui.a"),
-            app("B", "cicd", "dev.ensui.a")
+            app("A", "deploy", "dev.ensui.a"),
+            app("B", "deploy", "dev.ensui.a")
         ))
         .unwrap();
         let all = twice.validate().join("\n");
-        assert!(all.contains("the path \"cicd\"") && all.contains("the package"), "{all}");
+        assert!(all.contains("the path \"deploy\"") && all.contains("the package"), "{all}");
     }
 }

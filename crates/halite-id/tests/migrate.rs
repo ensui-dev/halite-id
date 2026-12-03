@@ -49,12 +49,12 @@ async fn an_old_installation_moves_across_with_everything() {
         "UPDATE settings SET value = '2026-11-29T02:00:00Z' WHERE key = 'created_at';
          INSERT INTO users (id, login, display_name, email, role, created_at, is_owner, email_verified) VALUES
            (1, 'ensui', 'Ensui', 'Ensui@Example.net', 'admin', 100, 1, 1), (2, 'ruislayer', 'Rui', 'rui@example.net', 'admin', 101, 0, 0);
-         INSERT INTO groups (id, name, created_at) VALUES (1, 'cicd-admins', 102);
+         INSERT INTO groups (id, name, created_at) VALUES (1, 'deploy-admins', 102);
          INSERT INTO group_members VALUES (1, 1, 103);
          INSERT INTO clients (client_id, name, kind, secret_hash, redirect_uris, first_party, created_at)
-           VALUES ('halite-cicd', 'Halite CI/CD', 'confidential', 'h', '[\"https://ci/auth/callback\"]', 1, 104);
-         INSERT INTO app_roles VALUES ('halite-cicd', 'admin', 'auto', 105);
-         INSERT INTO app_role_groups VALUES ('halite-cicd', 'admin', 1);
+           VALUES ('halite-deploy', 'Halite Deploy', 'confidential', 'h', '[\"https://ci/auth/callback\"]', 1, 104);
+         INSERT INTO app_roles VALUES ('halite-deploy', 'admin', 'auto', 105);
+         INSERT INTO app_role_groups VALUES ('halite-deploy', 'admin', 1);
          INSERT INTO signing_keys VALUES ('k1', x'0102', x'0304', 106, NULL);
          INSERT INTO passkeys (id, user_id, credential_id, alg, public_key, name, created_at) VALUES (5, 1, x'aa', -7, x'bb', 'phone', 107);
          INSERT INTO sessions (token_hash, user_id, stage, csrf, created_at, last_seen_at, expires_at, amr) VALUES ('s', 1, 'full', 'c', 108, 108, 9999999999, 'pwd otp mfa');

@@ -65,7 +65,7 @@ async fn groups_hold_users_and_name_the_claim() {
     let (_d, pool) = pool().await;
     accounts::add(&pool, &user("mario-f", "mario@example.net")).await.unwrap();
     accounts::add(&pool, &user("rui-c", "rui@example.net")).await.unwrap();
-    groups::add(&pool, "deployers", "Can deploy in Halite CI/CD").await.unwrap();
+    groups::add(&pool, "deployers", "Can deploy in Halite Deploy").await.unwrap();
     groups::add(&pool, "admins", "").await.unwrap();
     assert!(matches!(groups::add(&pool, "deployers", "").await, Err(groups::GroupError::Exists(_))));
     assert!(matches!(groups::add(&pool, "Bad Name", "").await, Err(groups::GroupError::BadName)));

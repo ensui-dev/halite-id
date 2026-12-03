@@ -1,5 +1,5 @@
 //! Groups: named sets of users, sent to apps in the `groups` claim. Each app maps group
-//! names to its own roles (e.g. Halite CI/CD's `deployers` → deployer).
+//! names to its own roles (e.g. Halite Deploy's `deployers` → deployer).
 
 use sqlx::PgPool;
 

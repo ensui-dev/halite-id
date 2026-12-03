@@ -152,7 +152,7 @@ else
 fi
 say ""
 say "Admin commands run as the service user, e.g.:"
-say "  sudo -u $user halite-id client add halite-cicd --name \"Halite CI/CD\" --redirect https://<cicd>/auth/callback --first-party --config $config"
+say "  sudo -u $user halite-id client add halite-deploy --name \"Halite Deploy\" --redirect https://<halite-deploy>/auth/callback --first-party --config $config"
 say "Restore a backup as root: sudo halite-id restore <backup dir> --config $config"
 say "Backups run daily into /var/lib/halite-id/backups; copy them off this server too, encrypted"
 say "(each holds secret.key)."
