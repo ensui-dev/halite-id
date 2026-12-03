@@ -62,9 +62,14 @@ pub struct AuthRequest {
     /// Must be `S256` when a challenge is given.
     #[serde(default)]
     pub code_challenge_method: Option<String>,
-    /// `none`: don't show any page; fail if not signed in or consent is needed.
+    /// `none`: don't show any page; fail if not signed in or consent is needed. `login`:
+    /// sign in again first, even if already signed in (a fresh second factor).
     #[serde(default)]
     pub prompt: Option<String>,
+    /// The longest time since the person signed in (seconds) the app accepts; an older
+    /// sign-in has to be done again first. `0` is the same as `prompt=login`.
+    #[serde(default)]
+    pub max_age: Option<String>,
     /// The API the access token is for (RFC 8707), e.g. Halite Deploy's public URL.
     #[serde(default)]
     pub resource: Option<String>,
@@ -72,6 +77,31 @@ pub struct AuthRequest {
 
 fn now() -> i64 {
     i64::try_from(unix_now()).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod fresh_tests {
+    use super::*;
+
+    fn req(prompt: Option<&str>, max_age: Option<&str>) -> AuthRequest {
+        serde_json::from_value(serde_json::json!({
+            "response_type": "code", "client_id": "c", "redirect_uri": "https://a/cb", "scope": "openid",
+            "prompt": prompt, "max_age": max_age,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn prompt_login_and_max_age_ask_for_a_fresh_sign_in() {
+        assert!(!must_sign_in_again(&req(None, None), 0, 1000));
+        assert!(!must_sign_in_again(&req(Some("none"), None), 0, 1000));
+        assert!(must_sign_in_again(&req(Some("login"), None), 999, 1000));
+        assert!(must_sign_in_again(&req(Some("consent login"), None), 999, 1000));
+        assert!(must_sign_in_again(&req(None, Some("0")), 1000, 1000));
+        assert!(must_sign_in_again(&req(None, Some("300")), 600, 1000));
+        assert!(!must_sign_in_again(&req(None, Some("300")), 700, 1000));
+        assert!(must_sign_in_again(&req(None, Some("soon")), 1000, 1000), "unreadable counts as 0");
+    }
 }
 
 fn enc(s: &str) -> String {
@@ -432,6 +462,21 @@ async fn authorize(
         let back = format!("/authorize?{}", req.query());
         return Redirect::to(&format!("/login?next={}", enc(&back))).into_response();
     };
+    let at = auth_time(&state.db, &cookie).await;
+    if must_sign_in_again(&req, at.0, now()) {
+        if none {
+            return error_to_app(&req, "login_required", "a fresh sign-in is needed", &issuer);
+        }
+        // Sign in again as the same person: this session ends, and the sign-in pages come
+        // back here without prompt and max_age, so a fresh sign-in passes. The app checks
+        // the ID token's auth_time.
+        if let Err(e) = crate::accounts::sign_out(&state.db, &cookie).await {
+            tracing::error!("cannot end a session for a fresh sign-in: {e}");
+        }
+        let back = format!("/authorize?{}", req.query());
+        return Redirect::to(&format!("/login?next={}&login={}", enc(&back), enc(&session.user.login)))
+            .into_response();
+    }
     for app in std::iter::once(client).chain(api.as_ref()) {
         if let Some(refusal) = check_access(&state, &req, app, &session, &origin, none, &issuer).await {
             return refusal;
@@ -444,8 +489,19 @@ async fn authorize(
         let body = consent_page(&session, client, &req, &scopes);
         return html_response(StatusCode::OK, ui::app_page("Allow access", &session, Nav::Home, &body));
     }
-    let at = auth_time(&state.db, &cookie).await;
     issue_code(&state, &req, client, &session, &scopes, at, &origin).await
+}
+
+/// Whether the request asks for a fresher sign-in than the session's (`prompt=login`, or a
+/// `max_age` the session is older than). An unreadable `max_age` counts as `0`.
+fn must_sign_in_again(req: &AuthRequest, signed_in_at: i64, now: i64) -> bool {
+    if req.prompt.as_deref().is_some_and(|p| p.split(' ').any(|v| v == "login")) {
+        return true;
+    }
+    req.max_age.as_deref().is_some_and(|m| {
+        let max = m.trim().parse::<i64>().unwrap_or(0);
+        max == 0 || now.saturating_sub(signed_in_at) > max
+    })
 }
 
 #[derive(Debug, Deserialize)]

@@ -873,3 +873,33 @@ async fn revoking_a_refresh_token_ends_the_sign_in() {
     let audited = halite_audit::recent(&s.pool, 50).await.unwrap();
     assert_eq!(audited.iter().filter(|e| e.action == "oidc.revoke").count(), 2);
 }
+
+#[tokio::test]
+async fn prompt_login_and_max_age_ask_for_a_fresh_sign_in() {
+    let s = site().await;
+    let (cookie, _) = signed_in(&s).await;
+    let extra = format!("&code_challenge={CHALLENGE}&code_challenge_method=S256");
+    let (_, loc, _) =
+        get(&s, Some(&cookie), &auth("app", "dev.ensui.halite:/callback", &format!("{extra}&max_age=3600")))
+            .await;
+    assert!(query_of(&loc.unwrap(), "code").is_some(), "a recent sign-in passes max_age");
+
+    let (_, loc, _) = get(
+        &s,
+        Some(&cookie),
+        &auth("app", "dev.ensui.halite:/callback", &format!("{extra}&prompt=none&max_age=0")),
+    )
+    .await;
+    assert_eq!(query_of(&loc.unwrap(), "error").as_deref(), Some("login_required"));
+
+    let (status, loc, _) =
+        get(&s, Some(&cookie), &auth("app", "dev.ensui.halite:/callback", &format!("{extra}&prompt=login")))
+            .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let loc = loc.unwrap();
+    assert!(loc.starts_with("/login?next=%2Fauthorize%3F") && loc.ends_with("&login=mario-f"), "{loc}");
+    assert!(!loc.contains("prompt"), "the way back doesn't ask again: {loc}");
+    let (status, _, page) = get(&s, Some(&cookie), &loc).await;
+    assert_eq!(status, StatusCode::OK, "the old session ended, so the sign-in form shows");
+    assert!(page.contains("Sign in again") && page.contains(r#"value="mario-f""#), "{page}");
+}
