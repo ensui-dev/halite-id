@@ -37,8 +37,8 @@ async fn site() -> Site {
             .unwrap();
     clients::add(
         &pool,
-        "cicd",
-        "Halite CI/CD",
+        "deploy",
+        "Halite Deploy",
         Kind::Confidential,
         &["https://ci.example.net/auth/callback".to_owned()],
         true,
@@ -176,12 +176,12 @@ async fn request_errors_go_back_to_the_app() {
 #[tokio::test]
 async fn signed_out_people_sign_in_and_come_back() {
     let s = site().await;
-    let (status, loc, _) = get(&s, None, &auth("cicd", "https://ci.example.net/auth/callback", "")).await;
+    let (status, loc, _) = get(&s, None, &auth("deploy", "https://ci.example.net/auth/callback", "")).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     let loc = loc.unwrap();
-    assert!(loc.starts_with("/login?next=%2Fauthorize%3Fresponse_type%3Dcode%26client_id%3Dcicd"), "{loc}");
+    assert!(loc.starts_with("/login?next=%2Fauthorize%3Fresponse_type%3Dcode%26client_id%3Ddeploy"), "{loc}");
     let (_, loc, _) =
-        get(&s, None, &auth("cicd", "https://ci.example.net/auth/callback", "&prompt=none")).await;
+        get(&s, None, &auth("deploy", "https://ci.example.net/auth/callback", "&prompt=none")).await;
     assert_eq!(query_of(&loc.unwrap(), "error").as_deref(), Some("login_required"));
 }
 
@@ -751,14 +751,14 @@ async fn first_party_apps_get_jwt_access_tokens_for_an_api() {
     use halite_id::access::{self, Approval};
     let s = site().await;
     let (cookie, _) = signed_in(&s).await;
-    clients::set_resource(&s.pool, "cicd", Some(API)).await.unwrap();
+    clients::set_resource(&s.pool, "deploy", Some(API)).await.unwrap();
     halite_id::groups::add(&s.pool, "deployers", "").await.unwrap();
-    access::set_role(&s.pool, "cicd", "deployer", &["deployers".into()], Approval::Auto).await.unwrap();
+    access::set_role(&s.pool, "deploy", "deployer", &["deployers".into()], Approval::Auto).await.unwrap();
 
     // Without a role in the API, the app can't get a token for it.
     let (status, _, body) = get(&s, Some(&cookie), &api_request(API)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(body.contains("Halite CI/CD"), "{body}");
+    assert!(body.contains("Halite Deploy"), "{body}");
 
     halite_id::groups::add_member(&s.pool, "deployers", "mario-f").await.unwrap();
     let (_, loc, _) = get(&s, Some(&cookie), &api_request(API)).await;
@@ -806,7 +806,7 @@ async fn first_party_apps_get_jwt_access_tokens_for_an_api() {
 async fn api_tokens_are_only_for_first_party_apps_and_known_apis() {
     let s = site().await;
     let (cookie, _) = signed_in(&s).await;
-    clients::set_resource(&s.pool, "cicd", Some(API)).await.unwrap();
+    clients::set_resource(&s.pool, "deploy", Some(API)).await.unwrap();
     let (_, loc, _) = get(&s, Some(&cookie), &api_request("https://unknown.example.net")).await;
     assert_eq!(query_of(&loc.unwrap(), "error").as_deref(), Some("invalid_target"));
     let (_, loc, _) =

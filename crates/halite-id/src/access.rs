@@ -392,10 +392,10 @@ mod tests {
             db::open(&dir.path().join("data"), &halite_db::testing::database_url().await).await.unwrap();
         clients::add(
             &pool,
-            "halite-cicd",
-            "Halite CI/CD",
+            "halite-deploy",
+            "Halite Deploy",
             clients::Kind::Confidential,
-            &["https://cicd.example.net/callback".to_owned()],
+            &["https://deploy.example.net/callback".to_owned()],
             true,
         )
         .await
@@ -411,7 +411,7 @@ mod tests {
         )
         .await
         .unwrap();
-        for g in ["cicd-admins", "cicd-deployers"] {
+        for g in ["deploy-admins", "deploy-deployers"] {
             groups::add(&pool, g, "").await.unwrap();
         }
         let id = accounts::find(&pool, "mario-f").await.unwrap().id;
@@ -421,26 +421,26 @@ mod tests {
     #[tokio::test]
     async fn apps_without_roles_are_open_and_roles_come_from_groups() {
         let (_d, pool, mario) = setup().await;
-        assert_eq!(decide(&pool, mario, "halite-cicd").await.unwrap(), Decision::Open);
-        assert_eq!(effective_roles(&pool, mario, "halite-cicd").await.unwrap(), None);
+        assert_eq!(decide(&pool, mario, "halite-deploy").await.unwrap(), Decision::Open);
+        assert_eq!(effective_roles(&pool, mario, "halite-deploy").await.unwrap(), None);
 
-        set_role(&pool, "halite-cicd", "deployer", &["cicd-deployers".to_owned()], Approval::Auto)
+        set_role(&pool, "halite-deploy", "deployer", &["deploy-deployers".to_owned()], Approval::Auto)
             .await
             .unwrap();
         assert_eq!(
-            decide(&pool, mario, "halite-cicd").await.unwrap(),
+            decide(&pool, mario, "halite-deploy").await.unwrap(),
             Decision::NoRole,
             "not in a granting group"
         );
-        assert_eq!(effective_roles(&pool, mario, "halite-cicd").await.unwrap(), Some(vec![]));
-        groups::add_member(&pool, "cicd-deployers", "mario-f").await.unwrap();
+        assert_eq!(effective_roles(&pool, mario, "halite-deploy").await.unwrap(), Some(vec![]));
+        groups::add_member(&pool, "deploy-deployers", "mario-f").await.unwrap();
         assert_eq!(
-            decide(&pool, mario, "halite-cicd").await.unwrap(),
+            decide(&pool, mario, "halite-deploy").await.unwrap(),
             Decision::Granted(vec!["deployer".into()])
         );
-        groups::remove_member(&pool, "cicd-deployers", "mario-f").await.unwrap();
+        groups::remove_member(&pool, "deploy-deployers", "mario-f").await.unwrap();
         assert_eq!(
-            effective_roles(&pool, mario, "halite-cicd").await.unwrap(),
+            effective_roles(&pool, mario, "halite-deploy").await.unwrap(),
             Some(vec![]),
             "leaving the group removes it"
         );
@@ -449,14 +449,16 @@ mod tests {
     #[tokio::test]
     async fn admin_roles_wait_for_approval_and_can_be_denied() {
         let (_d, pool, mario) = setup().await;
-        set_role(&pool, "halite-cicd", "admin", &["cicd-admins".to_owned()], Approval::Admin).await.unwrap();
-        set_role(&pool, "halite-cicd", "deployer", &["cicd-deployers".to_owned()], Approval::Auto)
+        set_role(&pool, "halite-deploy", "admin", &["deploy-admins".to_owned()], Approval::Admin)
             .await
             .unwrap();
-        groups::add_member(&pool, "cicd-admins", "mario-f").await.unwrap();
+        set_role(&pool, "halite-deploy", "deployer", &["deploy-deployers".to_owned()], Approval::Auto)
+            .await
+            .unwrap();
+        groups::add_member(&pool, "deploy-admins", "mario-f").await.unwrap();
 
         assert_eq!(
-            decide(&pool, mario, "halite-cicd").await.unwrap(),
+            decide(&pool, mario, "halite-deploy").await.unwrap(),
             Decision::Pending(vec!["admin".into()])
         );
         let pending = requests(&pool, true).await.unwrap();
@@ -464,36 +466,36 @@ mod tests {
             (pending.len(), pending[0].role.as_str(), pending[0].status.as_str()),
             (1, "admin", "pending")
         );
-        decide(&pool, mario, "halite-cicd").await.unwrap();
+        decide(&pool, mario, "halite-deploy").await.unwrap();
         assert_eq!(
             requests(&pool, true).await.unwrap().len(),
             1,
             "asking again doesn't duplicate the request"
         );
 
-        decide_request(&pool, "mario-f", "halite-cicd", "admin", false, "ensui").await.unwrap();
-        assert_eq!(decide(&pool, mario, "halite-cicd").await.unwrap(), Decision::Denied);
-        decide_request(&pool, "mario-f", "halite-cicd", "admin", true, "ensui").await.unwrap();
+        decide_request(&pool, "mario-f", "halite-deploy", "admin", false, "ensui").await.unwrap();
+        assert_eq!(decide(&pool, mario, "halite-deploy").await.unwrap(), Decision::Denied);
+        decide_request(&pool, "mario-f", "halite-deploy", "admin", true, "ensui").await.unwrap();
         assert_eq!(
-            decide(&pool, mario, "halite-cicd").await.unwrap(),
+            decide(&pool, mario, "halite-deploy").await.unwrap(),
             Decision::Granted(vec!["admin".into()])
         );
         let all = requests(&pool, false).await.unwrap();
         assert_eq!((all[0].status.as_str(), all[0].decided_by.as_deref()), ("approved", Some("ensui")));
 
         // An auto role applies while an admin role is still pending.
-        groups::add_member(&pool, "cicd-deployers", "mario-f").await.unwrap();
-        decide_request(&pool, "mario-f", "halite-cicd", "admin", false, "ensui").await.unwrap();
+        groups::add_member(&pool, "deploy-deployers", "mario-f").await.unwrap();
+        decide_request(&pool, "mario-f", "halite-deploy", "admin", false, "ensui").await.unwrap();
         assert_eq!(
-            decide(&pool, mario, "halite-cicd").await.unwrap(),
+            decide(&pool, mario, "halite-deploy").await.unwrap(),
             Decision::Granted(vec!["deployer".into()])
         );
 
         // Approval is only a gate: outside every granting group, the approved role is gone.
-        decide_request(&pool, "mario-f", "halite-cicd", "admin", true, "ensui").await.unwrap();
-        groups::remove_member(&pool, "cicd-admins", "mario-f").await.unwrap();
+        decide_request(&pool, "mario-f", "halite-deploy", "admin", true, "ensui").await.unwrap();
+        groups::remove_member(&pool, "deploy-admins", "mario-f").await.unwrap();
         assert_eq!(
-            effective_roles(&pool, mario, "halite-cicd").await.unwrap(),
+            effective_roles(&pool, mario, "halite-deploy").await.unwrap(),
             Some(vec!["deployer".into()])
         );
     }
@@ -504,7 +506,7 @@ mod tests {
         for bad in ["", "Admin", "-x", "a b", &"x".repeat(33)] {
             assert!(
                 matches!(
-                    set_role(&pool, "halite-cicd", bad, &[], Approval::Auto).await,
+                    set_role(&pool, "halite-deploy", bad, &[], Approval::Auto).await,
                     Err(AccessError::BadRole)
                 ),
                 "{bad:?}"
@@ -515,41 +517,41 @@ mod tests {
             Err(AccessError::NoApp(_))
         ));
         assert!(matches!(
-            set_role(&pool, "halite-cicd", "admin", &["nope".into()], Approval::Auto).await,
+            set_role(&pool, "halite-deploy", "admin", &["nope".into()], Approval::Auto).await,
             Err(AccessError::NoGroup(_))
         ));
-        set_role(&pool, "halite-cicd", "viewer", &[], Approval::Auto).await.unwrap();
+        set_role(&pool, "halite-deploy", "viewer", &[], Approval::Auto).await.unwrap();
         assert!(matches!(
-            decide_request(&pool, "mario-f", "halite-cicd", "viewer", true, "x").await,
+            decide_request(&pool, "mario-f", "halite-deploy", "viewer", true, "x").await,
             Err(AccessError::NoRequest(..))
         ));
         assert!(matches!(
-            decide_request(&pool, "mario-f", "halite-cicd", "admin", true, "x").await,
+            decide_request(&pool, "mario-f", "halite-deploy", "admin", true, "x").await,
             Err(AccessError::NoRole(..))
         ));
         assert!(matches!(
-            decide_request(&pool, "nobody", "halite-cicd", "viewer", true, "x").await,
+            decide_request(&pool, "nobody", "halite-deploy", "viewer", true, "x").await,
             Err(AccessError::NoUser(_))
         ));
 
         set_role(
             &pool,
-            "halite-cicd",
+            "halite-deploy",
             "admin",
-            &["cicd-admins".into(), "cicd-deployers".into()],
+            &["deploy-admins".into(), "deploy-deployers".into()],
             Approval::Admin,
         )
         .await
         .unwrap();
-        set_role(&pool, "halite-cicd", "admin", &["cicd-admins".into()], Approval::Admin).await.unwrap();
-        let r = roles(&pool, "halite-cicd").await.unwrap();
+        set_role(&pool, "halite-deploy", "admin", &["deploy-admins".into()], Approval::Admin).await.unwrap();
+        let r = roles(&pool, "halite-deploy").await.unwrap();
         assert_eq!(
             r[0],
-            AppRole { role: "admin".into(), approval: Approval::Admin, groups: vec!["cicd-admins".into()] },
+            AppRole { role: "admin".into(), approval: Approval::Admin, groups: vec!["deploy-admins".into()] },
             "redefining replaces groups"
         );
         assert_eq!(r[1].groups, Vec::<String>::new());
-        assert!(remove_role(&pool, "halite-cicd", "viewer").await.unwrap());
-        assert!(!remove_role(&pool, "halite-cicd", "viewer").await.unwrap());
+        assert!(remove_role(&pool, "halite-deploy", "viewer").await.unwrap());
+        assert!(!remove_role(&pool, "halite-deploy", "viewer").await.unwrap());
     }
 }

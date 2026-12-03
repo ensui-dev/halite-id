@@ -19,7 +19,7 @@
 //!   [--first-party]`: register an app; prints a confidential client's secret once
 //! - `halite-id client secret <id>` (a new secret), `client remove <id>`, `client list`
 //! - `halite-id client resource <id> <https://…>|--none`: make a client an API that
-//!   first-party apps may ask access tokens for (RFC 8707), e.g. Halite CI/CD
+//!   first-party apps may ask access tokens for (RFC 8707), e.g. Halite Deploy
 //! - `halite-id client device-keys-url <id> <https://…> [--verb VERB]|--none`: where the
 //!   app lists the phones that can act for a person and what they can do ("Review phones
 //!   that can deploy"), linked after a password or authenticator change
@@ -906,24 +906,24 @@ mod tests {
     fn parses_the_access_commands() {
         let a = |s: &str| admin_action(&s.split(' ').map(str::to_owned).collect::<Vec<_>>());
         assert_eq!(
-            a("app role set halite-cicd admin --group cicd-admins --approval admin --group ops"),
+            a("app role set halite-deploy admin --group deploy-admins --approval admin --group ops"),
             Some(AdminAction::AppRoleSet {
-                client: "halite-cicd".into(),
+                client: "halite-deploy".into(),
                 role: "admin".into(),
-                groups: vec!["cicd-admins".into(), "ops".into()],
+                groups: vec!["deploy-admins".into(), "ops".into()],
                 approval: Approval::Admin
             })
         );
         assert_eq!(
-            a("app role set halite-cicd viewer"),
+            a("app role set halite-deploy viewer"),
             Some(AdminAction::AppRoleSet {
-                client: "halite-cicd".into(),
+                client: "halite-deploy".into(),
                 role: "viewer".into(),
                 groups: vec![],
                 approval: Approval::Auto
             })
         );
-        assert_eq!(a("app role set halite-cicd admin --approval sometimes"), None);
+        assert_eq!(a("app role set halite-deploy admin --approval sometimes"), None);
         assert_eq!(
             a("app role remove forgejo user"),
             Some(AdminAction::AppRoleRemove { client: "forgejo".into(), role: "user".into() })
@@ -931,15 +931,15 @@ mod tests {
         assert_eq!(a("app roles forgejo"), Some(AdminAction::AppRoles("forgejo".into())));
         assert_eq!(a("access list --pending"), Some(AdminAction::AccessList { pending: true }));
         assert_eq!(
-            a("access deny mario-f halite-cicd admin"),
+            a("access deny mario-f halite-deploy admin"),
             Some(AdminAction::AccessDecide {
                 login: "mario-f".into(),
-                client: "halite-cicd".into(),
+                client: "halite-deploy".into(),
                 role: "admin".into(),
                 approve: false
             })
         );
-        assert_eq!(a("access approve mario-f halite-cicd"), None);
+        assert_eq!(a("access approve mario-f halite-deploy"), None);
     }
 
     #[test]

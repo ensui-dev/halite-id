@@ -13,7 +13,7 @@ data_dir = "/var/lib/halite-id"
 # database_url = "postgres:///halite_id?host=/run/postgresql"
 
 [web]
-# Halite ID listens on loopback; publish it through the Cloudflare Tunnel. (Halite CI/CD
+# Halite ID listens on loopback; publish it through the Cloudflare Tunnel. (Halite Deploy
 # on the same server uses 8080.)
 listen = "127.0.0.1:8081"
 # Its public address (https): the OpenID Connect issuer, in every token. Apps are
@@ -26,12 +26,12 @@ client_ip_header = "CF-Connecting-IP"
 # https://<this site>/app/<path>/callback, one [[android_app]] table each. Halite ID serves
 # /.well-known/assetlinks.json for all of them, with the SHA-256 fingerprints of each app's
 # signing certificates. Register each app as a client, e.g.:
-#   halite-id client add halite-cicd-android --name "Halite CI/CD" --public --first-party \
-#     --redirect https://<this site>/app/cicd/callback
-# and make Halite CI/CD an API the app may get access tokens for (its public URL):
-#   halite-id client resource <cicd client id> https://halite-cicd.example.net
+#   halite-id client add halite-deploy-android --name "Halite Deploy" --public --first-party \
+#     --redirect https://<this site>/app/deploy/callback
+# and make Halite Deploy an API the app may get access tokens for (its public URL):
+#   halite-id client resource <Halite Deploy client id> https://deploy.example.net
 # [[android_app]]
-# name = "Halite CI/CD"
-# path = "cicd"
-# package = "dev.ensui.halite.cicd"
+# name = "Halite Deploy"
+# path = "deploy"
+# package = "dev.ensui.halite.deploy"
 # sha256_cert_fingerprints = ["AB:CD:…"]

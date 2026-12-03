@@ -43,7 +43,7 @@ pub struct Client {
     /// Disabled clients can't sign anyone in.
     pub disabled: bool,
     /// The API this client is, if it is one (RFC 8707 resource indicator, e.g. Halite
-    /// CI/CD's `https://halite-cicd.example.net`): first-party apps may ask for access
+    /// Halite Deploy's `https://deploy.example.net`): first-party apps may ask for access
     /// tokens for it, carrying the person's roles in this client.
     pub resource: Option<String>,
     /// Where this app lists the phones that can act for a person (device keys, suite D40),
@@ -400,7 +400,7 @@ mod tests {
     fn redirect_uris() {
         for ok in [
             "https://git.ensui.dev/user/oauth2/halite-id/callback",
-            "https://halite-cicd.ensui.dev/auth/callback",
+            "https://deploy.halite.sh/auth/callback",
             "http://localhost:8080/callback",
             "http://127.0.0.1:3000/cb",
             "http://[::1]:3000/cb",
@@ -435,7 +435,7 @@ mod tests {
 
     #[test]
     fn page_links() {
-        for ok in ["https://halite-cicd.example.net/account#phones", "http://localhost:8080/account"] {
+        for ok in ["https://deploy.example.net/account#phones", "http://localhost:8080/account"] {
             assert!(valid_page_url(ok), "{ok}");
         }
         for bad in [
@@ -453,12 +453,12 @@ mod tests {
 
     #[test]
     fn resource_indicators() {
-        for ok in ["https://halite-cicd.ensui.dev", "https://api.example.net/v1", "http://localhost:8080"] {
+        for ok in ["https://deploy.halite.sh", "https://api.example.net/v1", "http://localhost:8080"] {
             assert!(valid_resource(ok), "{ok}");
         }
         for bad in [
             "",
-            "halite-cicd",
+            "halite-deploy",
             "https://",
             "https:///x",
             "http://ci.example.net",

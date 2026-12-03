@@ -95,14 +95,14 @@ async fn render_list(
     let body = html! {
         h1 { "Groups" }
         (notice(message))
-        p.muted { "Apps receive each user's groups and map them to their own roles (for example Halite CI/CD: deployers → deployer)." }
+        p.muted { "Apps receive each user's groups and map them to their own roles (for example Halite Deploy: deployers → deployer)." }
         (ui::card("Add a group", &html! {
             form.inline method="post" action="/groups" {
                 input type="hidden" name="_csrf" value=(session.csrf);
                 label for="gname" { "Name" }
                 input #gname name="name" required pattern="[a-z0-9][a-z0-9-]{0,38}" placeholder="deployers";
                 label for="gdesc" { "What it's for" }
-                input #gdesc name="description" maxlength="200" placeholder="Can deploy in Halite CI/CD";
+                input #gdesc name="description" maxlength="200" placeholder="Can deploy in Halite Deploy";
                 button type="submit" { "Add group" }
             }
         }))

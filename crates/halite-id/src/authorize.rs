@@ -65,7 +65,7 @@ pub struct AuthRequest {
     /// `none`: don't show any page; fail if not signed in or consent is needed.
     #[serde(default)]
     pub prompt: Option<String>,
-    /// The API the access token is for (RFC 8707), e.g. Halite CI/CD's public URL.
+    /// The API the access token is for (RFC 8707), e.g. Halite Deploy's public URL.
     #[serde(default)]
     pub resource: Option<String>,
 }
