@@ -191,10 +191,21 @@ struct LoginForm {
 }
 
 fn login_form(error: Option<&str>, login: &str, next: &str) -> Markup {
+    login_form_titled("Sign in", None, error, login, next)
+}
+
+fn login_form_titled(
+    title: &str,
+    note: Option<&str>,
+    error: Option<&str>,
+    login: &str,
+    next: &str,
+) -> Markup {
     form_page(
-        "Sign in",
+        title,
         error,
         &html! {
+            @if let Some(n) = note { p { (n) } }
             form method="post" action="/login" {
                 label for="login" { "Login" }
                 input #login name="login" autocomplete="username" required value=(login) autofocus;
@@ -220,7 +231,19 @@ async fn login_page(
             Redirect::to(&code_url(&next)).into_response()
         };
     }
-    html_response(StatusCode::OK, login_form(None, "", &next))
+    match q.login.as_deref().filter(|l| !l.is_empty() && l.len() <= 64) {
+        Some(again) => html_response(
+            StatusCode::OK,
+            login_form_titled(
+                "Sign in again",
+                Some("The app asks you to confirm it's you: sign in again, with your second factor."),
+                None,
+                again,
+                &next,
+            ),
+        ),
+        None => html_response(StatusCode::OK, login_form(None, "", &next)),
+    }
 }
 
 /// Where to go after signing in: a path on this site only (starts with one `/`, no
@@ -262,6 +285,9 @@ fn code_url(next: &str) -> String {
 #[derive(Debug, Default, Deserialize)]
 struct NextQuery {
     next: Option<String>,
+    /// Set when an app asked for a fresh sign-in: the login to fill in.
+    #[serde(default)]
+    login: Option<String>,
 }
 
 /// The lockout key for a login: per login *and* client address, so failures from one
