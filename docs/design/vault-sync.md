@@ -30,22 +30,26 @@ screens.
   A stolen Halite ID sign-in isn't enough.
 - **Optional.** Every app works alone, and sync is off by default. Leaving sync keeps the
   local vault.
-- **Same crypto everywhere.** The primitives live in halite-mobile-core, compiled to WASM for
-  the web.
+- **One protocol, two implementations.** The phones use halite-mobile-core (Rust). The web
+  implements the same protocol in TypeScript (owner, 2026-12-07). Both are held to a written
+  specification and shared test vectors (see "Compatibility"), not to shared code.
 
 Non-goals for now: sharing a vault between people, push notifications, and recovering without
 any device or backup.
 
 ## Primitives
 
-| Use | Primitive | Crate |
-| --- | --- | --- |
-| Encryption | ChaCha20-Poly1305, with a 12-byte random nonce | `ring`, as `.halb` |
-| Signatures | Ed25519 (PKCS#8 keys) | `ring` |
-| Key agreement | X25519 with stored keys | `x25519-dalek` (`StaticSecret`, zeroize, builds for wasm). `ring` only has single-use keys. |
-| Sealing to a device | HPKE, RFC 9180 base mode: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305 | `hpke` (on dalek, builds for wasm) |
-| Derivation, hashing | HKDF-SHA256, SHA-256 | `ring` |
-| Passphrase | Argon2id with `.halb` format 3's parameters (64 MiB, t = 3, p = 1) | as today |
+| Use | Primitive | Phones (Rust) | Web (TypeScript) |
+| --- | --- | --- | --- |
+| Encryption | ChaCha20-Poly1305, with a 12-byte random nonce | `ring`, as `.halb` | an audited library (WebCrypto has no ChaCha20) |
+| Signatures | Ed25519 | `ring` | WebCrypto Ed25519 where available, otherwise an audited library |
+| Key agreement | X25519 with stored keys | `x25519-dalek` (`ring` only has single-use keys) | WebCrypto X25519 where available, otherwise an audited library |
+| Sealing to a device | HPKE, RFC 9180 base mode: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305 | `hpke` | an RFC 9180 library, checked against RFC 9180's own vectors |
+| Derivation, hashing | HKDF-SHA256, SHA-256 | `ring` | WebCrypto |
+| Passphrase | Argon2id with `.halb` format 3's parameters (64 MiB, t = 3, p = 1) | as today | a WebAssembly Argon2id build in a Web Worker: pure JavaScript is too slow at 64 MiB |
+
+The web's library choices are its own, as long as they pass the vectors and the security
+review.
 
 **Encoding rule:** every hash and HKDF input in this document is a list of fields, each
 prefixed with its length as a 4-byte big-endian number (written `[a, b, c]`). Every X25519
@@ -163,7 +167,7 @@ The new device is N and the approver is A. Halite ID signs both in as the same a
    - `shared = X25519(eA, dX_N)`, refusing an all-zero result;
    - `T = SHA256([request id, commit, info, eA_pub, nA, A's device id, dS_pub, dX_pub, nN])`;
    - `w = HKDF(shared, salt = T, info = "halite-vault pair words v1")`, whose first 33 bits are
-     three 11-bit indices into the core's fixed 2048-word list.
+     three 11-bit indices into the specification's fixed 2048-word list.
 
    N shows the three words. A shows its own set among two decoy sets drawn from the same list,
    in random order, plus "None of these match". No decoy shares a word with the real set or
@@ -302,18 +306,42 @@ device or read anything.
   each other's latest version.
 - **Metadata:** device count, model names, platforms and sync times.
 
+## Compatibility
+
+The phones and the web share no code, so a written specification and test vectors keep them
+in step. The specification covers:
+- `.halb` format 3;
+- otpauth parsing and its refusals;
+- TOTP output;
+- website normalisation (DM26);
+- merging by setup key (DM13);
+- everything in this document: the encoding, the transcript, the words, the wrap, HPKE use, the
+  log records, snapshot format 1 and merging.
+
+The test vectors are generated from the Rust implementation, and each implementation runs
+them in its tests. They include:
+- `.halb` files with known passphrases, plus wrong-passphrase, newer-format and damaged cases;
+- otpauth inputs with their results or error codes;
+- TOTP at fixed times;
+- pairing transcripts with their words and wraps;
+- log and snapshot cases, including the attacks: a fake approver, a replayed snapshot from a
+  removed device, a fork and a rollback.
+
+Error names are shared too (`wrong_passphrase`, `unsupported_format`, `corrupt_file`,
+`invalid_otpauth`, …), so the web and the phones can show the same copy.
+
 ## Split of work
 
-- **halite-mobile-core**:
+- **halite-mobile-core** (Rust, for the phones):
+  - the specification and the vectors;
   - x25519-dalek and HPKE;
   - Ed25519 records and log checks;
-  - the word list and the pairing transcript;
-  - snapshot format 1 with entry ids, versions and deletion records;
-  - merging;
-  - the WASM bindings.
-- **Halite ID**: the API, storage, client, audit, limits and the account-page
-  device list.
-- **The apps:** the screens in the web and mobile designs, backed by the core.
+  - the pairing transcript;
+  - snapshot format 1 and merging.
+- **The web Vault** (TypeScript, in halite-vault): the same protocol, against the specification
+  and vectors.
+- **Halite ID**: the API, storage, client, audit, limits and the account-page device list.
+- **The apps:** the screens in the web and mobile designs.
 
 ## Changes from draft 1
 
@@ -334,5 +362,7 @@ device or read anything.
   - the 90-day catch-up notice;
   - the words shown again on N's confirmation;
   - earlier-epoch snapshots deleted on re-key.
+- The web implements the protocol in TypeScript against a specification and shared vectors,
+  not the Rust core compiled to WASM (owner, 2026-12-07).
 - The owner's answers are applied: sync in Halite ID, readable model names only, 10
   snapshots, and "Delete all" removes only that device.
