@@ -29,3 +29,7 @@ public_url = "http://localhost:8081"
 TOML
 cargo run -p halite-id -- serve --config /tmp/halite-id.toml
 ```
+
+## AI usage
+
+Halite is built with AI assistance, and every change is reviewed by a person before it is merged. See [AI_USAGE.md](AI_USAGE.md).
