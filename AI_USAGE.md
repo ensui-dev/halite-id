@@ -1,7 +1,8 @@
 # AI usage
 
-Halite is built with AI assistance. The project uses Claude Code, Anthropic's coding tool, with
-models such as Claude Opus 5.5 and Claude Fable 5.2.
+Halite is built with AI assistance. The project currently uses Claude Code, Anthropic's coding
+tool, with Anthropic's Claude models. Other tools and models, including ones from other
+providers, may be used in the future; everything below applies whichever is used.
 
 ## What the AI does
 
