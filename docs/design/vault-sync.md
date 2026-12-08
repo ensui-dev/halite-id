@@ -1,7 +1,8 @@
-# Halite Vault sync: protocol design (draft 3)
+# Halite Vault sync: protocol design (draft 4)
 
 Status: approved from the crypto side, after two reviews. Draft 3 adds the second review's
-four small fixes and drops old snapshots on re-key. Nothing here is built.
+four small fixes and drops old snapshots on re-key. Draft 4 adds re-joining in place of an old
+browser entry (below), which needs its own review. Nothing here is built.
 
 Builds on:
 - D108: the web Vault.
@@ -153,7 +154,8 @@ The new device is N and the approver is A. Halite ID signs both in as the same a
 
 1. **Commit.** N makes:
    - `dS`, `dX` and a 16-byte nonce `nN`;
-   - `info = [model_name, platform]`;
+   - `info = [model_name, platform, old_device_id]`, where `old_device_id` is empty or the
+     device id of this browser's earlier entry (see "Re-joining in place of an old entry");
    - `commit = SHA256(["halite-vault pair commit v1", dS_pub, dX_pub, info, nN])`.
 
    N posts `commit` and `info`. The server returns a request id. N shows "Waiting for approval
@@ -200,6 +202,30 @@ The new device is N and the approver is A. Halite ID signs both in as the same a
    request is spent.
 
 Requests expire after 5 minutes, with at most 3 pending per account.
+
+### Re-joining in place of an old entry
+
+A browser that can no longer unlock its vault (passkey-only, and the passkey keeps failing; web
+`vault.md` §3, mobile `vault.md` §11) can join again as a new device. It may still know the device
+id of its earlier entry and send it as `old_device_id` in `info`.
+
+- **It's a hint, never proof.** The browser is locked, so it can't sign with the old entry's
+  `dS` and can't show that it is the same browser. Nothing is ever removed because of the hint.
+- **It's bound like the name.** It sits inside the commitment and `T`, so the server can't swap
+  which entry the approver is later told about.
+- **The join is unchanged.** Steps 1 to 8 run as above, and the approval carries no removal.
+- **Confirmed.** After "Yes" in step 6, N posts its signature with its new `dS` over
+  `["halite-vault pair confirmed v1", T]`. A, which may still have the request open, verifies it
+  against the `add` record. Only then can A read the hint for this request.
+- **The offer, on A only.** A offers "remove the old entry" only if `old_device_id` names a current
+  member in the log whose platform is a browser, that isn't A or N. It's unticked by default and
+  sits behind a danger confirmation. A phone entry is never offered.
+- **Removing is the ordinary removal.** If the person confirms, A calls the normal removal with a
+  re-key ("Removing a device and re-keying"), as a separate request. The server applies its usual
+  rules to it and doesn't look at the hint.
+- **Otherwise** (no hint, an id that doesn't qualify, A closed before the confirmation arrived, or
+  the person declines), the old entry stays. The new device asks the person once to remove it from
+  Devices, as the designs say.
 
 **Strength:**
 - The commitment stops the relay from choosing keys until the words match: 33 bits, so 1 in
@@ -277,6 +303,7 @@ device or read anything.
   | `POST /requests/{id}/answer` | A's pairing key. |
   | `POST /requests/{id}/reveal` | N's keys. |
   | `POST /requests/{id}/approve` | The add record, the signature over `T`, the wrapped key. |
+  | `POST /requests/{id}/confirmed` | N's signature over `T` after its "Yes", for A. |
   | `POST /requests/{id}/deny` | Deny. |
   | `DELETE /requests/{id}` | Cancel. |
   | `POST /devices/{id}/remove` | Atomic: the record, the seals, the snapshot. |
@@ -366,3 +393,8 @@ Error names are shared too (`wrong_passphrase`, `unsupported_format`, `corrupt_f
   not the Rust core compiled to WASM (owner, 2026-12-07).
 - The owner's answers are applied: sync in Halite ID, readable model names only, 10
   snapshots, and "Delete all" removes only that device.
+- Draft 4:
+  - re-joining in place of an old browser entry: an unproven `old_device_id` hint, bound in
+    `info`, `commit` and `T`;
+  - N's signed confirmation, after which A may offer the ordinary removal of that entry;
+  - the offer is unticked by default, behind a danger confirmation, and never for a phone.
