@@ -605,11 +605,11 @@ async fn users_body(state: &AppState, session: &Session, message: Option<(Tone, 
             form.inline method="post" action="/users" {
                 input type="hidden" name="_csrf" value=(session.csrf);
                 label for="login" { "Login" }
-                input #login name="login" required pattern="[a-z0-9][a-z0-9-]{0,38}" placeholder="mario-f";
+                input #login name="login" required pattern="[a-z0-9][a-z0-9-]{0,38}" placeholder="lee-m";
                 label for="name" { "Name" }
-                input #name name="name" required maxlength="100" placeholder="Mario Ferreira";
+                input #name name="name" required maxlength="100" placeholder="Lee Moreau";
                 label for="email" { "Email" }
-                input #email name="email" type="email" required maxlength="254" placeholder="mario@example.net";
+                input #email name="email" type="email" required maxlength="254" placeholder="lee@example.net";
                 label for="role" { "Role" }
                 select #role name="role" { @for r in roles { option value=(r.as_str()) selected[*r == Role::Member] { (r.as_str()) } } }
                 button type="submit" { "Add and show the setup link" }

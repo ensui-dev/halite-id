@@ -137,7 +137,7 @@ async fn site() -> Site {
         router(AppState::new(pool.clone(), About::new("halite-id", "0.1.0"), ORIGIN, None).with_keys(keys));
     let link = accounts::add(
         &pool,
-        &NewUser { login: "mario-f", display_name: "Mario F", email: "m@example.net", role: Role::Member },
+        &NewUser { login: "lee-m", display_name: "Lee M", email: "l@example.net", role: Role::Member },
     )
     .await
     .unwrap();
@@ -160,7 +160,7 @@ async fn site() -> Site {
 /// A password-stage session: (cookie, csrf).
 async fn pending(s: &Site) -> (String, String) {
     let token =
-        accounts::sign_in_password(&s.pool, "mario-f", "a long enough passphrase".into(), &Origin::default())
+        accounts::sign_in_password(&s.pool, "lee-m", "a long enough passphrase".into(), &Origin::default())
             .await
             .unwrap();
     let csrf = accounts::session(&s.pool, &token).await.unwrap().unwrap().csrf;
@@ -310,8 +310,8 @@ async fn a_passkey_can_be_removed() {
     let (_, opts, _) = post_json(&s, &cookie, &csrf, "/account/passkeys/options", &reauth(&s).await).await;
     post_json(&s, &cookie, &csrf, "/account/passkeys", &device.register(opts["challenge"].as_str().unwrap()))
         .await;
-    let mario = accounts::find(&s.pool, "mario-f").await.unwrap();
-    let keys = halite_id::passkeys::list(&s.pool, mario.id).await.unwrap();
+    let lee = accounts::find(&s.pool, "lee-m").await.unwrap();
+    let keys = halite_id::passkeys::list(&s.pool, lee.id).await.unwrap();
     assert_eq!(keys.len(), 1);
     let req = Request::post(format!("/account/passkeys/{}/remove", keys[0].id))
         .header(header::COOKIE, &cookie)
@@ -320,7 +320,7 @@ async fn a_passkey_can_be_removed() {
         .body(Body::from(format!("_csrf={csrf}")))
         .unwrap();
     assert_eq!(s.app.clone().oneshot(req).await.unwrap().status(), StatusCode::SEE_OTHER);
-    assert_eq!(halite_id::passkeys::list(&s.pool, mario.id).await.unwrap().len(), 0);
+    assert_eq!(halite_id::passkeys::list(&s.pool, lee.id).await.unwrap().len(), 0);
     let (pcookie, _) = pending(&s).await;
     assert!(
         !page(&s, &pcookie, "/login/code").await.contains(r#"data-passkey="signin""#),

@@ -27,7 +27,7 @@ async fn a_backup_restores_the_database_and_secret_key() {
     let config = config_at(&dir.path().join("data")).await;
     let pool = db::open(&config.data_dir, &config.database_url).await.unwrap();
     halite_id::secrets::Sealer::load_or_create(&config.data_dir).unwrap();
-    accounts::add(&pool, &user("mario-f")).await.unwrap();
+    accounts::add(&pool, &user("lee-m")).await.unwrap();
     let serving = backup::lock(&config.data_dir).unwrap();
     let made = backup::create(&config, &dir.path().join("backups"), 14).unwrap();
     backup::verify(&config, &made).unwrap();
@@ -40,7 +40,7 @@ async fn a_backup_restores_the_database_and_secret_key() {
     let fresh = config_at(&dir.path().join("new-server")).await;
     backup::restore(&fresh, &made, None).unwrap();
     let restored = db::open(&fresh.data_dir, &fresh.database_url).await.unwrap();
-    assert_eq!(accounts::find(&restored, "mario-f").await.unwrap().login, "mario-f");
+    assert_eq!(accounts::find(&restored, "lee-m").await.unwrap().login, "lee-m");
     assert_eq!(
         std::fs::read(fresh.data_dir.join("secret.key")).unwrap(),
         std::fs::read(config.data_dir.join("secret.key")).unwrap(),

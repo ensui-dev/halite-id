@@ -133,9 +133,9 @@ async fn live_app_tokens(pool: &sqlx::PgPool, login: &str) -> i64 {
 #[tokio::test]
 async fn changing_the_password_needs_the_current_one_and_a_code_and_signs_out_elsewhere() {
     let s = site().await;
-    let (cookie, csrf, secret) = user_with_secret(&s, "mario-f", Role::Member).await;
-    let other = second_session(&s, "mario-f", &secret, step_now()).await;
-    app_signed_in(&s.pool, "mario-f").await;
+    let (cookie, csrf, secret) = user_with_secret(&s, "lee-m", Role::Member).await;
+    let other = second_session(&s, "lee-m", &secret, step_now()).await;
+    app_signed_in(&s.pool, "lee-m").await;
     halite_id::clients::set_device_keys_url(
         &s.pool,
         "phone",
@@ -154,7 +154,7 @@ async fn changing_the_password_needs_the_current_one_and_a_code_and_signs_out_el
     );
     assert!(
         page.contains(r#"href="/account" preload aria-current="page""#)
-            && page.contains(r#"<span class="login">mario-f</span>"#)
+            && page.contains(r#"<span class="login">lee-m</span>"#)
     );
 
     let form = |current: &str, new: &str, confirm: &str, c: &str| {
@@ -179,13 +179,13 @@ async fn changing_the_password_needs_the_current_one_and_a_code_and_signs_out_el
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(body.contains("Wrong current password or code."));
-    allow_reuse(&s, "mario-f").await;
+    allow_reuse(&s, "lee-m").await;
     let (status, body) =
         post(&s, &cookie, "/account/password", &form(PASS, "another long passphrase", "different", "000000"))
             .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(body.contains("don&#39;t match") || body.contains("don't match"));
-    allow_reuse(&s, "mario-f").await;
+    allow_reuse(&s, "lee-m").await;
     let (status, body) =
         post(&s, &cookie, "/account/password", &form(PASS, "short", "short", &code(&secret, step_now())))
             .await;
@@ -208,7 +208,7 @@ async fn changing_the_password_needs_the_current_one_and_a_code_and_signs_out_el
         accounts::session(&s.pool, cookie.trim_start_matches("halite_id=")).await.unwrap().is_some(),
         "this one stays"
     );
-    assert_eq!(live_app_tokens(&s.pool, "mario-f").await, 0, "apps and phones are signed out too");
+    assert_eq!(live_app_tokens(&s.pool, "lee-m").await, 0, "apps and phones are signed out too");
     assert!(body.contains("sessions and apps are signed out"));
     assert!(
         body.contains(
@@ -217,7 +217,7 @@ async fn changing_the_password_needs_the_current_one_and_a_code_and_signs_out_el
         "device keys survive the change, so the confirmation points to them: {body}"
     );
     assert!(
-        accounts::sign_in_password(&s.pool, "mario-f", "another long passphrase".into(), &Origin::default())
+        accounts::sign_in_password(&s.pool, "lee-m", "another long passphrase".into(), &Origin::default())
             .await
             .is_ok()
     );
@@ -229,8 +229,8 @@ async fn changing_the_password_needs_the_current_one_and_a_code_and_signs_out_el
 #[tokio::test]
 async fn pairing_a_new_authenticator_replaces_the_old_one() {
     let s = site().await;
-    let (cookie, csrf, old) = user_with_secret(&s, "mario-f", Role::Member).await;
-    app_signed_in(&s.pool, "mario-f").await;
+    let (cookie, csrf, old) = user_with_secret(&s, "lee-m", Role::Member).await;
+    app_signed_in(&s.pool, "lee-m").await;
     let (status, page) = get(&s, &cookie, "/account/totp").await;
     assert_eq!(status, StatusCode::OK);
     assert!(page.contains("<svg") && page.contains("otpauth://totp/"), "QR code and link shown");
@@ -241,26 +241,26 @@ async fn pairing_a_new_authenticator_replaces_the_old_one() {
     let new = page.split(r#"name="secret" value=""#).nth(1).unwrap().split('"').next().unwrap().to_owned();
     let form =
         |c: &str, nc: &str| format!("_csrf={csrf}&current={}&code={c}&secret={new}&new_code={nc}", enc(PASS));
-    allow_reuse(&s, "mario-f").await;
+    allow_reuse(&s, "lee-m").await;
     let (status, body) = post(&s, &cookie, "/account/totp", &form(&code(&old, step_now()), "000000")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(body.contains("doesn&#39;t match") || body.contains("doesn't match"));
     assert!(body.contains(&new), "the same new key is kept for another try");
-    allow_reuse(&s, "mario-f").await;
+    allow_reuse(&s, "lee-m").await;
     let (status, body) =
         post(&s, &cookie, "/account/totp", &form(&code(&old, step_now()), &code(&new, step_now()))).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("sessions and apps are signed out"));
-    assert_eq!(live_app_tokens(&s.pool, "mario-f").await, 0, "apps and phones are signed out too");
+    assert_eq!(live_app_tokens(&s.pool, "lee-m").await, 0, "apps and phones are signed out too");
     assert!(!body.contains("Review phones"), "no app lists phones, so no link (suite D44)");
     // The old authenticator no longer signs in; the new one does.
     let pending =
-        accounts::sign_in_password(&s.pool, "mario-f", PASS.into(), &Origin::default()).await.unwrap();
-    allow_reuse(&s, "mario-f").await;
+        accounts::sign_in_password(&s.pool, "lee-m", PASS.into(), &Origin::default()).await.unwrap();
+    allow_reuse(&s, "lee-m").await;
     assert!(
         accounts::sign_in_code(&s.pool, &pending, &code(&old, step_now()), &Origin::default()).await.is_err()
     );
-    allow_reuse(&s, "mario-f").await;
+    allow_reuse(&s, "lee-m").await;
     assert!(
         accounts::sign_in_code(&s.pool, &pending, &code(&new, step_now()), &Origin::default()).await.is_ok()
     );
@@ -269,9 +269,9 @@ async fn pairing_a_new_authenticator_replaces_the_old_one() {
 #[tokio::test]
 async fn sessions_can_be_signed_out_one_by_one_or_all_others() {
     let s = site().await;
-    let (cookie, csrf, secret) = user_with_secret(&s, "mario-f", Role::Member).await;
-    let a = second_session(&s, "mario-f", &secret, step_now()).await;
-    let b = second_session(&s, "mario-f", &secret, step_now()).await;
+    let (cookie, csrf, secret) = user_with_secret(&s, "lee-m", Role::Member).await;
+    let a = second_session(&s, "lee-m", &secret, step_now()).await;
+    let b = second_session(&s, "lee-m", &secret, step_now()).await;
     let (_, page) = get(&s, &cookie, "/account").await;
     let id = page.split("/account/sessions/").nth(1).unwrap().split('/').next().unwrap().to_owned();
     let (status, _) =
@@ -368,19 +368,19 @@ async fn the_last_admin_cannot_be_removed_by_another_path() {
 #[tokio::test]
 async fn people_edit_their_profile_and_make_new_recovery_codes() {
     let s = site().await;
-    let (cookie, csrf, secret) = user_with_secret(&s, "mario-f", Role::Member).await;
+    let (cookie, csrf, secret) = user_with_secret(&s, "lee-m", Role::Member).await;
     add_user(&s.pool, "taken", Role::Member).await;
     let (_, page) = get(&s, &cookie, "/account").await;
-    assert!(page.contains("Your profile") && page.contains(r#"value="mario-f@example.net""#));
+    assert!(page.contains("Your profile") && page.contains(r#"value="lee-m@example.net""#));
     let (status, body) = post(
         &s,
         &cookie,
         "/account/profile",
-        &format!("_csrf={csrf}&name=M%C3%A1rio%20F&email=mf%40example.net"),
+        &format!("_csrf={csrf}&name=L%C3%A9a%20M&email=lm%40example.net"),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(body.contains("Profile saved") && body.contains(r#"value="mf@example.net""#));
+    assert!(body.contains("Profile saved") && body.contains(r#"value="lm@example.net""#));
     let (status, body) =
         post(&s, &cookie, "/account/profile", &format!("_csrf={csrf}&name=X&email=taken%40example.net"))
             .await;
@@ -393,7 +393,7 @@ async fn people_edit_their_profile_and_make_new_recovery_codes() {
         post(&s, &cookie, "/account/recovery", &format!("_csrf={csrf}&current=wrong&code=000000")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(body.contains("Wrong current password or code."));
-    allow_reuse(&s, "mario-f").await;
+    allow_reuse(&s, "lee-m").await;
     let (status, body) = post(
         &s,
         &cookie,
@@ -403,8 +403,8 @@ async fn people_edit_their_profile_and_make_new_recovery_codes() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body.matches("<li><code>").count(), 10);
-    let mario = accounts::find(&s.pool, "mario-f").await.unwrap();
-    assert_eq!(halite_id::recovery::remaining(&s.pool, mario.id).await.unwrap(), 10);
+    let lee = accounts::find(&s.pool, "lee-m").await.unwrap();
+    assert_eq!(halite_id::recovery::remaining(&s.pool, lee.id).await.unwrap(), 10);
     let audited = halite_audit::recent(&s.pool, 20).await.unwrap();
     assert!(audited.iter().any(|e| e.action == "account.profile"));
     assert!(audited.iter().any(|e| e.action == "account.recovery_codes" && e.outcome == "denied"));
@@ -458,7 +458,7 @@ async fn admins_manage_app_roles_and_decide_access_requests() {
     use halite_id::access::{self, Decision};
     let s = site().await;
     let (admin, acsrf, _) = user_with_secret(&s, "ensui", Role::Admin).await;
-    let (member, mcsrf, _) = user_with_secret(&s, "mario-f", Role::Member).await;
+    let (member, mcsrf, _) = user_with_secret(&s, "lee-m", Role::Member).await;
     halite_id::clients::add(
         &s.pool,
         "halite-deploy",
@@ -502,30 +502,29 @@ async fn admins_manage_app_roles_and_decide_access_requests() {
     assert_eq!(status, StatusCode::FORBIDDEN, "the CSRF token is checked");
 
     // A request appears on the home page and the queue; approving it lets the person in.
-    halite_id::groups::add_member(&s.pool, "deploy-admins", "mario-f").await.unwrap();
-    let mario = accounts::find(&s.pool, "mario-f").await.unwrap().id;
+    halite_id::groups::add_member(&s.pool, "deploy-admins", "lee-m").await.unwrap();
+    let lee = accounts::find(&s.pool, "lee-m").await.unwrap().id;
     assert_eq!(
-        access::decide(&s.pool, mario, "halite-deploy").await.unwrap(),
+        access::decide(&s.pool, lee, "halite-deploy").await.unwrap(),
         Decision::Pending(vec!["admin".into()])
     );
     assert!(get(&s, &admin, "/").await.1.contains("1 access request is waiting for your decision."));
     assert!(!get(&s, &member, "/").await.1.contains("access request"), "only admins see it");
     let (_, queue) = get(&s, &admin, "/access").await;
-    assert!(queue.contains("<strong>mario-f</strong>") && queue.contains("Approve"), "{queue}");
-    let decide =
-        |d: &str| format!("_csrf={acsrf}&login=mario-f&client=halite-deploy&role=admin&decision={d}");
+    assert!(queue.contains("<strong>lee-m</strong>") && queue.contains("Approve"), "{queue}");
+    let decide = |d: &str| format!("_csrf={acsrf}&login=lee-m&client=halite-deploy&role=admin&decision={d}");
     let (status, page) = post(&s, &admin, "/access/decide", &decide("approve")).await;
     assert_eq!(status, StatusCode::OK);
     assert!(page.contains("No requests waiting.") && page.contains("Approved"), "{page}");
     assert_eq!(
-        access::decide(&s.pool, mario, "halite-deploy").await.unwrap(),
+        access::decide(&s.pool, lee, "halite-deploy").await.unwrap(),
         Decision::Granted(vec!["admin".into()])
     );
     let (status, _) = post(&s, &admin, "/access/decide", &decide("maybe")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     post(&s, &admin, "/access/decide", &decide("deny")).await;
     assert_eq!(
-        access::decide(&s.pool, mario, "halite-deploy").await.unwrap(),
+        access::decide(&s.pool, lee, "halite-deploy").await.unwrap(),
         Decision::Denied,
         "a decision can be changed"
     );
@@ -534,7 +533,7 @@ async fn admins_manage_app_roles_and_decide_access_requests() {
     let (status, _) =
         post(&s, &admin, "/apps/halite-deploy/roles/admin/remove", &format!("_csrf={acsrf}")).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
-    assert_eq!(access::decide(&s.pool, mario, "halite-deploy").await.unwrap(), Decision::Open);
+    assert_eq!(access::decide(&s.pool, lee, "halite-deploy").await.unwrap(), Decision::Open);
     let audited = halite_audit::recent(&s.pool, 30).await.unwrap();
     for action in ["app.role.set", "access.approve", "access.deny", "app.role.remove"] {
         assert!(audited.iter().any(|e| e.action == action && e.actor == "ensui"), "{action} audited");

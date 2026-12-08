@@ -964,20 +964,20 @@ mod tests {
     #[tokio::test]
     async fn setup_then_two_step_sign_in_then_session() {
         let (_d, pool) = pool().await;
-        let secret = ready_user(&pool, "mario-f", Role::Admin).await;
-        let user = find(&pool, "mario-f").await.unwrap();
+        let secret = ready_user(&pool, "lee-m", Role::Admin).await;
+        let user = find(&pool, "lee-m").await.unwrap();
         assert!(user.ready);
         assert_eq!(user.role(), Role::Admin);
 
         let origin = Origin { address: Some("203.0.113.9".into()), user_agent: Some("test".into()) };
         let pending =
-            sign_in_password(&pool, "mario-f", "a long enough passphrase".into(), &origin).await.unwrap();
+            sign_in_password(&pool, "lee-m", "a long enough passphrase".into(), &origin).await.unwrap();
         let half = session(&pool, &pending).await.unwrap().unwrap();
         assert_eq!(half.stage, "password");
         let full = sign_in_code(&pool, &pending, &code_for(&secret, 0), &origin).await.unwrap();
         assert!(session(&pool, &pending).await.unwrap().is_none(), "the password-stage token is gone");
         let s = session(&pool, &full).await.unwrap().unwrap();
-        assert_eq!((s.stage.as_str(), s.user.login.as_str(), s.csrf.len()), ("full", "mario-f", 64));
+        assert_eq!((s.stage.as_str(), s.user.login.as_str(), s.csrf.len()), ("full", "lee-m", 64));
         sign_out(&pool, &full).await.unwrap();
         assert!(session(&pool, &full).await.unwrap().is_none());
     }
@@ -992,7 +992,7 @@ mod tests {
         let (_d, pool) = pool().await;
         // Steps are fixed once, so a 30-second boundary passing mid-test can't change them.
         let base = settled_now() / totp::STEP;
-        let link = add_user(&pool, "mario-f", Role::Member).await.unwrap();
+        let link = add_user(&pool, "lee-m", Role::Member).await.unwrap();
         let secret = totp::base32_encode(&totp::new_secret());
         complete_setup(
             &pool,
@@ -1004,7 +1004,7 @@ mod tests {
         .await
         .unwrap();
         let o = Origin::default();
-        for (login, pw) in [("mario-f", "wrong password!!"), ("nobody", "a long enough passphrase")] {
+        for (login, pw) in [("lee-m", "wrong password!!"), ("nobody", "a long enough passphrase")] {
             let err = sign_in_password(&pool, login, pw.into(), &o).await.unwrap_err();
             assert_eq!(err.to_string(), SIGN_IN_FAILED);
         }
@@ -1014,8 +1014,7 @@ mod tests {
             Err(AccountError::SignIn)
         ));
 
-        let pending =
-            sign_in_password(&pool, "mario-f", "a long enough passphrase".into(), &o).await.unwrap();
+        let pending = sign_in_password(&pool, "lee-m", "a long enough passphrase".into(), &o).await.unwrap();
         assert!(matches!(sign_in_code(&pool, &pending, "000000", &o).await, Err(AccountError::SignIn)));
         // The code used at setup can't be used again; the next step's can, once.
         assert!(matches!(
@@ -1026,7 +1025,7 @@ mod tests {
         // than a step, and any current step is still newer than the one setup used.
         let fresh = code_at_step(&secret, settled_now() / totp::STEP);
         sign_in_code(&pool, &pending, &fresh, &o).await.unwrap();
-        let again = sign_in_password(&pool, "mario-f", "a long enough passphrase".into(), &o).await.unwrap();
+        let again = sign_in_password(&pool, "lee-m", "a long enough passphrase".into(), &o).await.unwrap();
         assert!(
             matches!(sign_in_code(&pool, &again, &fresh, &o).await, Err(AccountError::SignIn)),
             "no replay"
@@ -1062,23 +1061,23 @@ mod tests {
     async fn disabling_or_resetting_ends_sessions_and_idle_sessions_expire() {
         let (_d, pool) = pool().await;
         // A member: the first admin would be the owner, who can't be disabled.
-        let secret = ready_user(&pool, "mario-f", Role::Member).await;
+        let secret = ready_user(&pool, "lee-m", Role::Member).await;
         let o = Origin::default();
         let sign_in = || async {
-            let p = sign_in_password(&pool, "mario-f", "a long enough passphrase".into(), &o).await.unwrap();
+            let p = sign_in_password(&pool, "lee-m", "a long enough passphrase".into(), &o).await.unwrap();
             // A fresh step each time is needed (codes are single-use): fake the last step back.
             sqlx::query("UPDATE users SET totp_last_step = 0").execute(&pool).await.unwrap();
             sign_in_code(&pool, &p, &code_for(&secret, 0), &o).await.unwrap()
         };
         let s = sign_in().await;
-        disable(&pool, "mario-f").await.unwrap();
+        disable(&pool, "lee-m").await.unwrap();
         assert!(session(&pool, &s).await.unwrap().is_none());
         assert!(matches!(
-            sign_in_password(&pool, "mario-f", "a long enough passphrase".into(), &o).await,
+            sign_in_password(&pool, "lee-m", "a long enough passphrase".into(), &o).await,
             Err(AccountError::SignIn)
         ));
-        let link = reset(&pool, "mario-f").await.unwrap();
-        assert!(!find(&pool, "mario-f").await.unwrap().ready);
+        let link = reset(&pool, "lee-m").await.unwrap();
+        assert!(!find(&pool, "lee-m").await.unwrap().ready);
         complete_setup(&pool, &link, "a long enough passphrase".into(), &secret, &code_for(&secret, 1))
             .await
             .unwrap();
