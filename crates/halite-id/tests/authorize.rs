@@ -55,12 +55,7 @@ async fn site() -> Site {
 async fn signed_in(s: &Site) -> (String, String) {
     let link = accounts::add(
         &s.pool,
-        &NewUser {
-            login: "mario-f",
-            display_name: "Mario F",
-            email: "mario@example.net",
-            role: Role::Member,
-        },
+        &NewUser { login: "lee-m", display_name: "Lee M", email: "lee@example.net", role: Role::Member },
     )
     .await
     .unwrap();
@@ -79,7 +74,7 @@ async fn signed_in(s: &Site) -> (String, String) {
         .await
         .unwrap();
     let pending =
-        accounts::sign_in_password(&s.pool, "mario-f", "a long enough passphrase".into(), &Origin::default())
+        accounts::sign_in_password(&s.pool, "lee-m", "a long enough passphrase".into(), &Origin::default())
             .await
             .unwrap();
     let full = accounts::sign_in_code(&s.pool, &pending, &code(step), &Origin::default()).await.unwrap();
@@ -337,7 +332,7 @@ async fn codes_become_verified_id_tokens_and_userinfo_works() {
     let s = site().await;
     let (cookie, _) = signed_in(&s).await;
     halite_id::groups::add(&s.pool, "deployers", "").await.unwrap();
-    halite_id::groups::add_member(&s.pool, "deployers", "mario-f").await.unwrap();
+    halite_id::groups::add_member(&s.pool, "deployers", "lee-m").await.unwrap();
     let code = app_code(&s, &cookie).await;
     let form = format!(
         "grant_type=authorization_code&client_id=app&code={code}&redirect_uri=dev.ensui.halite%3A%2Fcallback&code_verifier={VERIFIER}"
@@ -346,14 +341,14 @@ async fn codes_become_verified_id_tokens_and_userinfo_works() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!((body["token_type"].as_str(), body["expires_in"].as_i64()), (Some("Bearer"), Some(600)));
     let claims = verified_claims(&s, body["id_token"].as_str().unwrap()).await;
-    let mario = accounts::find(&s.pool, "mario-f").await.unwrap();
+    let lee = accounts::find(&s.pool, "lee-m").await.unwrap();
     assert_eq!(claims["iss"], ISSUER);
     assert_eq!(claims["aud"], "app");
-    assert_eq!(claims["sub"], mario.id.to_string());
+    assert_eq!(claims["sub"], lee.id.to_string());
     assert_eq!(claims["nonce"], "n0nce");
     assert_eq!(
         (claims["preferred_username"].as_str(), claims["email"].as_str()),
-        (Some("mario-f"), Some("mario@example.net"))
+        (Some("lee-m"), Some("lee@example.net"))
     );
     assert_eq!(claims["groups"], serde_json::json!(["deployers"]));
     assert_eq!(claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(), 600);
@@ -373,7 +368,7 @@ async fn codes_become_verified_id_tokens_and_userinfo_works() {
     let info: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(
         (info["sub"].as_str(), info["name"].as_str()),
-        (Some(mario.id.to_string().as_str()), Some("Mario F"))
+        (Some(lee.id.to_string().as_str()), Some("Lee M"))
     );
     let bad = s
         .app
@@ -478,7 +473,7 @@ async fn refresh_tokens_rotate_and_reuse_ends_the_sign_in() {
 
     let code = app_code(&s, &cookie).await;
     let (_, fresh) = token(&s, None, &format!("grant_type=authorization_code&client_id=app&code={code}&redirect_uri=dev.ensui.halite%3A%2Fcallback&code_verifier={VERIFIER}")).await;
-    accounts::disable(&s.pool, "mario-f").await.unwrap();
+    accounts::disable(&s.pool, "lee-m").await.unwrap();
     let (_, disabled_refresh) = token(
         &s,
         None,
@@ -504,7 +499,7 @@ async fn a_self_chosen_email_is_not_sent_as_verified() {
     let claims = verified_claims(&s, body["id_token"].as_str().unwrap()).await;
     assert_eq!(claims["email_verified"], true, "an address an admin entered is vouched for");
 
-    accounts::update_profile(&s.pool, "mario-f", "Mario F", "mario@example.net").await.unwrap();
+    accounts::update_profile(&s.pool, "lee-m", "Lee M", "lee@example.net").await.unwrap();
     let (_, body) = token(&s, None, &exchange(app_code(&s, &cookie).await)).await;
     assert_eq!(
         verified_claims(&s, body["id_token"].as_str().unwrap()).await["email_verified"],
@@ -512,7 +507,7 @@ async fn a_self_chosen_email_is_not_sent_as_verified() {
         "saving the same address keeps it"
     );
 
-    accounts::update_profile(&s.pool, "mario-f", "Mario F", "someone-else@example.net").await.unwrap();
+    accounts::update_profile(&s.pool, "lee-m", "Lee M", "someone-else@example.net").await.unwrap();
     let (_, body) = token(&s, None, &exchange(app_code(&s, &cookie).await)).await;
     let claims = verified_claims(&s, body["id_token"].as_str().unwrap()).await;
     assert_eq!(
@@ -609,12 +604,12 @@ async fn app_roles_gate_sign_in_and_reach_the_tokens() {
     assert_eq!(query_of(&loc.unwrap(), "error").as_deref(), Some("access_denied"));
 
     // An admin-approved role: waits, then works once approved.
-    halite_id::groups::add_member(&s.pool, "app-admins", "mario-f").await.unwrap();
+    halite_id::groups::add_member(&s.pool, "app-admins", "lee-m").await.unwrap();
     let (status, _, body) = get(&s, Some(&cookie), &ask()).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(body.contains("Waiting for approval") && body.contains("(admin)"), "{body}");
     assert_eq!(access::requests(&s.pool, true).await.unwrap().len(), 1);
-    access::decide_request(&s.pool, "mario-f", "app", "admin", true, "ensui").await.unwrap();
+    access::decide_request(&s.pool, "lee-m", "app", "admin", true, "ensui").await.unwrap();
     let (_, loc, _) = get(&s, Some(&cookie), &ask()).await;
     let code = query_of(&loc.unwrap(), "code").expect("a code once approved");
     let (status, tokens) = token(&s, None, &exchange(code)).await;
@@ -628,15 +623,15 @@ async fn app_roles_gate_sign_in_and_reach_the_tokens() {
     );
 
     // Roles follow the groups at refresh; with none left, the refresh is refused.
-    halite_id::groups::add_member(&s.pool, "app-users", "mario-f").await.unwrap();
+    halite_id::groups::add_member(&s.pool, "app-users", "lee-m").await.unwrap();
     let refresh = |t: &str| format!("grant_type=refresh_token&client_id=app&refresh_token={t}");
     let (status, next) = token(&s, None, &refresh(tokens["refresh_token"].as_str().unwrap())).await;
     assert_eq!(status, StatusCode::OK, "{next}");
     let refreshed = verified_claims(&s, next["id_token"].as_str().unwrap()).await;
     assert_eq!(refreshed["roles"], serde_json::json!(["admin", "user"]));
     assert_eq!(refreshed["amr"], serde_json::json!(["pwd", "otp", "mfa"]), "amr survives refreshes");
-    halite_id::groups::remove_member(&s.pool, "app-admins", "mario-f").await.unwrap();
-    halite_id::groups::remove_member(&s.pool, "app-users", "mario-f").await.unwrap();
+    halite_id::groups::remove_member(&s.pool, "app-admins", "lee-m").await.unwrap();
+    halite_id::groups::remove_member(&s.pool, "app-users", "lee-m").await.unwrap();
     let (status, body) = token(&s, None, &refresh(next["refresh_token"].as_str().unwrap())).await;
     assert_eq!((status, body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "{body}");
 
@@ -649,9 +644,9 @@ async fn app_roles_gate_sign_in_and_reach_the_tokens() {
 async fn a_verifier_without_a_challenge_is_a_pkce_downgrade_and_refused() {
     let s = site().await;
     let (cookie, _) = signed_in(&s).await;
-    let mario = accounts::find(&s.pool, "mario-f").await.unwrap();
+    let lee = accounts::find(&s.pool, "lee-m").await.unwrap();
     sqlx::query("INSERT INTO consents (user_id, client_id, scope, granted_at) VALUES ($1, 'forgejo', 'openid profile email groups', 0)")
-        .bind(mario.id)
+        .bind(lee.id)
         .execute(&s.pool)
         .await
         .unwrap();
@@ -760,7 +755,7 @@ async fn first_party_apps_get_jwt_access_tokens_for_an_api() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(body.contains("Halite Deploy"), "{body}");
 
-    halite_id::groups::add_member(&s.pool, "deployers", "mario-f").await.unwrap();
+    halite_id::groups::add_member(&s.pool, "deployers", "lee-m").await.unwrap();
     let (_, loc, _) = get(&s, Some(&cookie), &api_request(API)).await;
     let code = query_of(&loc.unwrap(), "code").expect("a code");
     let (status, tokens) = token(&s, None, &api_exchange(&code, &format!("&resource={API}"))).await;
@@ -774,7 +769,7 @@ async fn first_party_apps_get_jwt_access_tokens_for_an_api() {
     assert_eq!(at["aud"], API);
     assert_eq!(at["client_id"], "app");
     assert_eq!(at["roles"], serde_json::json!(["deployer"]), "the roles in the API, not the app");
-    assert_eq!(at["preferred_username"], "mario-f");
+    assert_eq!(at["preferred_username"], "lee-m");
     assert_eq!(at["exp"].as_i64().unwrap() - at["iat"].as_i64().unwrap(), 600);
     assert_eq!(at["jti"].as_str().unwrap().len(), 22);
     let id = verified_claims(&s, tokens["id_token"].as_str().unwrap()).await;
@@ -797,7 +792,7 @@ async fn first_party_apps_get_jwt_access_tokens_for_an_api() {
     assert_eq!(verified_claims(&s, next["access_token"].as_str().unwrap()).await["aud"], API);
 
     // Losing the API role ends the refreshes.
-    halite_id::groups::remove_member(&s.pool, "deployers", "mario-f").await.unwrap();
+    halite_id::groups::remove_member(&s.pool, "deployers", "lee-m").await.unwrap();
     let (status, body) = token(&s, None, &refresh(next["refresh_token"].as_str().unwrap(), "")).await;
     assert_eq!((status, body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "{body}");
 }
@@ -897,9 +892,9 @@ async fn prompt_login_and_max_age_ask_for_a_fresh_sign_in() {
             .await;
     assert_eq!(status, StatusCode::SEE_OTHER);
     let loc = loc.unwrap();
-    assert!(loc.starts_with("/login?next=%2Fauthorize%3F") && loc.ends_with("&login=mario-f"), "{loc}");
+    assert!(loc.starts_with("/login?next=%2Fauthorize%3F") && loc.ends_with("&login=lee-m"), "{loc}");
     assert!(!loc.contains("prompt"), "the way back doesn't ask again: {loc}");
     let (status, _, page) = get(&s, Some(&cookie), &loc).await;
     assert_eq!(status, StatusCode::OK, "the old session ended, so the sign-in form shows");
-    assert!(page.contains("Sign in again") && page.contains(r#"value="mario-f""#), "{page}");
+    assert!(page.contains("Sign in again") && page.contains(r#"value="lee-m""#), "{page}");
 }

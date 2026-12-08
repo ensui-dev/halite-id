@@ -931,15 +931,15 @@ mod tests {
         assert_eq!(a("app roles forgejo"), Some(AdminAction::AppRoles("forgejo".into())));
         assert_eq!(a("access list --pending"), Some(AdminAction::AccessList { pending: true }));
         assert_eq!(
-            a("access deny mario-f halite-deploy admin"),
+            a("access deny lee-m halite-deploy admin"),
             Some(AdminAction::AccessDecide {
-                login: "mario-f".into(),
+                login: "lee-m".into(),
                 client: "halite-deploy".into(),
                 role: "admin".into(),
                 approve: false
             })
         );
-        assert_eq!(a("access approve mario-f halite-deploy"), None);
+        assert_eq!(a("access approve lee-m halite-deploy"), None);
     }
 
     #[test]
@@ -954,36 +954,27 @@ mod tests {
         assert_eq!(parse(&args(&["serve", "extra"])), Command::Usage);
         let d = || PathBuf::from(config::DEFAULT_PATH);
         assert_eq!(
-            parse(&args(&[
-                "user",
-                "add",
-                "mario-f",
-                "--name",
-                "Mario F",
-                "--email",
-                "m@example.net",
-                "--admin"
-            ])),
+            parse(&args(&["user", "add", "lee-m", "--name", "Lee M", "--email", "l@example.net", "--admin"])),
             Command::Admin {
                 config: d(),
                 action: AdminAction::UserAdd {
-                    login: "mario-f".into(),
-                    email: "m@example.net".into(),
-                    name: "Mario F".into(),
+                    login: "lee-m".into(),
+                    email: "l@example.net".into(),
+                    name: "Lee M".into(),
                     admin: true
                 }
             }
         );
         assert_eq!(
-            parse(&args(&["user", "add", "mario-f", "--name", "Mario F"])),
+            parse(&args(&["user", "add", "lee-m", "--name", "Lee M"])),
             Command::Usage,
             "email is required"
         );
         assert_eq!(
-            parse(&args(&["group", "join", "deployers", "mario-f", "--config", "/c"])),
+            parse(&args(&["group", "join", "deployers", "lee-m", "--config", "/c"])),
             Command::Admin {
                 config: PathBuf::from("/c"),
-                action: AdminAction::GroupJoin { group: "deployers".into(), login: "mario-f".into() }
+                action: AdminAction::GroupJoin { group: "deployers".into(), login: "lee-m".into() }
             }
         );
         assert_eq!(parse(&args(&["audit", "--limit", "0"])), Command::Usage);

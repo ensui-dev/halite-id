@@ -10,18 +10,18 @@ async fn pool() -> (tempfile::TempDir, sqlx::PgPool) {
 }
 
 fn user<'a>(login: &'a str, email: &'a str) -> NewUser<'a> {
-    NewUser { login, display_name: "Mario Ferreira", email, role: Role::Member }
+    NewUser { login, display_name: "Lee Moreau", email, role: Role::Member }
 }
 
 #[tokio::test]
 async fn users_have_a_valid_login_name_and_unique_email() {
     let (_d, pool) = pool().await;
-    let link = accounts::add(&pool, &user("mario-f", "mario@example.net")).await.unwrap();
+    let link = accounts::add(&pool, &user("lee-m", "lee@example.net")).await.unwrap();
     assert!(link.starts_with("hs1_"));
-    let row = accounts::find(&pool, "mario-f").await.unwrap();
+    let row = accounts::find(&pool, "lee-m").await.unwrap();
     assert_eq!(
         (row.display_name.as_str(), row.email.as_str(), row.role()),
-        ("Mario Ferreira", "mario@example.net", Role::Member)
+        ("Lee Moreau", "lee@example.net", Role::Member)
     );
     for (login, email, expected) in [
         ("Bad", "x@example.net", "logins use"),
@@ -35,23 +35,20 @@ async fn users_have_a_valid_login_name_and_unique_email() {
     let blank = NewUser { login: "x", display_name: "  ", email: "x@example.net", role: Role::Member };
     assert!(matches!(accounts::add(&pool, &blank).await, Err(AccountError::Invalid(_))));
     assert!(
-        matches!(
-            accounts::add(&pool, &user("other", "MARIO@example.net")).await,
-            Err(AccountError::Exists(_))
-        ),
+        matches!(accounts::add(&pool, &user("other", "LEE@example.net")).await, Err(AccountError::Exists(_))),
         "emails are unique, ignoring case"
     );
     assert!(matches!(
-        accounts::add(&pool, &user("mario-f", "new@example.net")).await,
+        accounts::add(&pool, &user("lee-m", "new@example.net")).await,
         Err(AccountError::Exists(_))
     ));
 
-    accounts::update_profile(&pool, "mario-f", "Mário F.", "mf@example.net").await.unwrap();
-    let row = accounts::find(&pool, "mario-f").await.unwrap();
-    assert_eq!((row.display_name.as_str(), row.email.as_str()), ("Mário F.", "mf@example.net"));
+    accounts::update_profile(&pool, "lee-m", "Léa M.", "lm@example.net").await.unwrap();
+    let row = accounts::find(&pool, "lee-m").await.unwrap();
+    assert_eq!((row.display_name.as_str(), row.email.as_str()), ("Léa M.", "lm@example.net"));
     accounts::add(&pool, &user("someone", "someone@example.net")).await.unwrap();
     assert!(matches!(
-        accounts::update_profile(&pool, "someone", "S", "mf@example.net").await,
+        accounts::update_profile(&pool, "someone", "S", "lm@example.net").await,
         Err(AccountError::Exists(_))
     ));
     assert!(matches!(
@@ -63,28 +60,25 @@ async fn users_have_a_valid_login_name_and_unique_email() {
 #[tokio::test]
 async fn groups_hold_users_and_name_the_claim() {
     let (_d, pool) = pool().await;
-    accounts::add(&pool, &user("mario-f", "mario@example.net")).await.unwrap();
+    accounts::add(&pool, &user("lee-m", "lee@example.net")).await.unwrap();
     accounts::add(&pool, &user("rui-c", "rui@example.net")).await.unwrap();
     groups::add(&pool, "deployers", "Can deploy in Halite Deploy").await.unwrap();
     groups::add(&pool, "admins", "").await.unwrap();
     assert!(matches!(groups::add(&pool, "deployers", "").await, Err(groups::GroupError::Exists(_))));
     assert!(matches!(groups::add(&pool, "Bad Name", "").await, Err(groups::GroupError::BadName)));
 
-    groups::add_member(&pool, "deployers", "mario-f").await.unwrap();
-    groups::add_member(&pool, "deployers", "mario-f").await.unwrap();
+    groups::add_member(&pool, "deployers", "lee-m").await.unwrap();
+    groups::add_member(&pool, "deployers", "lee-m").await.unwrap();
     groups::add_member(&pool, "deployers", "rui-c").await.unwrap();
-    groups::add_member(&pool, "admins", "mario-f").await.unwrap();
-    assert!(matches!(
-        groups::add_member(&pool, "nope", "mario-f").await,
-        Err(groups::GroupError::NotFound(_))
-    ));
+    groups::add_member(&pool, "admins", "lee-m").await.unwrap();
+    assert!(matches!(groups::add_member(&pool, "nope", "lee-m").await, Err(groups::GroupError::NotFound(_))));
     assert!(matches!(
         groups::add_member(&pool, "admins", "ghost").await,
         Err(groups::GroupError::NotFound(_))
     ));
-    assert_eq!(groups::members(&pool, "deployers").await.unwrap(), ["mario-f", "rui-c"]);
-    let mario = accounts::find(&pool, "mario-f").await.unwrap();
-    assert_eq!(groups::of_user(&pool, mario.id).await.unwrap(), ["admins", "deployers"]);
+    assert_eq!(groups::members(&pool, "deployers").await.unwrap(), ["lee-m", "rui-c"]);
+    let lee = accounts::find(&pool, "lee-m").await.unwrap();
+    assert_eq!(groups::of_user(&pool, lee.id).await.unwrap(), ["admins", "deployers"]);
     let listed = groups::list(&pool).await.unwrap();
     assert_eq!(
         listed.iter().map(|g| (g.name.as_str(), g.members)).collect::<Vec<_>>(),
@@ -94,11 +88,7 @@ async fn groups_hold_users_and_name_the_claim() {
     assert!(groups::remove_member(&pool, "deployers", "rui-c").await.unwrap());
     assert!(!groups::remove_member(&pool, "deployers", "rui-c").await.unwrap());
     assert!(groups::remove(&pool, "admins").await.unwrap());
-    assert_eq!(
-        groups::of_user(&pool, mario.id).await.unwrap(),
-        ["deployers"],
-        "memberships go with the group"
-    );
+    assert_eq!(groups::of_user(&pool, lee.id).await.unwrap(), ["deployers"], "memberships go with the group");
 }
 
 #[test]
@@ -116,8 +106,8 @@ async fn a_reset_leaves_nothing_from_before_working() {
     // A reset is for a lost or compromised device or account: passkeys, recovery codes,
     // sessions and the tokens apps hold must all stop working, not just the password.
     let (_d, pool) = pool().await;
-    accounts::add(&pool, &user("mario-f", "mario@example.net")).await.unwrap();
-    let id = accounts::find(&pool, "mario-f").await.unwrap().id;
+    accounts::add(&pool, &user("lee-m", "lee@example.net")).await.unwrap();
+    let id = accounts::find(&pool, "lee-m").await.unwrap().id;
     for (sql, binds) in [
         (
             "INSERT INTO clients (client_id, name, kind, redirect_uris, created_at) VALUES ('app', 'App', 'public', '[]', 0)",
@@ -141,7 +131,7 @@ async fn a_reset_leaves_nothing_from_before_working() {
         let q = if binds == 1 { q.bind(id) } else { q };
         q.execute(&pool).await.unwrap();
     }
-    accounts::reset(&pool, "mario-f").await.unwrap();
+    accounts::reset(&pool, "lee-m").await.unwrap();
     let count = |sql: &'static str| {
         let pool = pool.clone();
         async move { sqlx::query_as::<_, (i64,)>(sql).bind(id).fetch_one(&pool).await.unwrap().0 }
